@@ -1,0 +1,3843 @@
+<#
+  TaskManager.ps1  (Task Manager v1.0) - a no-install task manager GUI for Windows PowerShell 5.1 / PowerShell 7 on Windows.
+  Uses only built-in .NET WinForms. Tasks are saved to $HOME\TaskManager.json. An older $HOME\PSTasks.json is copied over
+  automatically the first time (the old file is left in place as a backup).
+
+  Run:  powershell -ExecutionPolicy Bypass -WindowStyle Hidden -File .\TaskManager.ps1
+  Or paste the whole script into a PowerShell window.
+
+  Tasks tab : tasks in collapsible sections (click a header to collapse/expand).
+              Group by your own sections, or by due date.
+              Rename, add, reorder or delete sections with the Sections... button, or right-click a section header.
+              Sections can have subsections (and those can have their own); they show indented under their parent
+              and collapse with it.
+  Projects  : create projects (status, due date, notes) and link tasks to them with the Project box when adding,
+              or right-click a task > Project. The tab shows each project's progress and its tasks.
+  Reports   : completed and open tasks for Today / This week / Last week / This month / Last month / This year, with an
+              "Only show completed" option. Group by Sections (default: sections and subsections, each with
+              its completed and open tasks) or by Completed / Open. Details: Don't show / Partial (default) / Full.
+              Copy the report as text or export it to CSV; both follow these choices.
+  Snoozed   : snoozed tasks wait here and come back automatically (with a notification) when the time is up.
+  Moving    : click the up/down arrows on a task (or Ctrl+Up / Ctrl+Down) to move it to the previous/next section.
+              Right-click an arrow to pick any section above/below and jump straight there.
+              Sections (with their subsections) can be moved into another section: right-click a section
+              heading > Move into, or use Sections... > Move into.
+  Details   : select a task to see and type its details in the pane on the right (saved automatically).
+              A grey preview of the details shows after each task's title (cut off before the next column);
+              hover over a task to see more. Search looks in details too.
+  Priority  : Critical, High, Normal, Low. Critical tasks are bold on light red, High tasks bold on light amber.
+  Tasks tab : empty sections collapse automatically (click to peek inside). "Show completed" keeps done tasks
+              in their own section (crossed out, at the bottom). "Show snoozed" (off by default) shows snoozed
+              tasks in their sections too.
+  Briefing  : a window listing open Critical and High tasks appears when the app starts and every day at a set
+              time (default 6:00 AM). Turn it on/off and change the time on the Settings tab.
+  Weeks     : each week (Sunday-Saturday) keeps its own sections, projects and tasks. A task shows in the
+              weeks from when it was added to the week it was finished (not after). Use the arrows at the top
+              of the sidebar to look at other weeks. When a new week starts you're asked whether to bring the
+              most recent week's active and snoozed tasks and open projects over (Yes is the default).
+              Reports and project progress look across all weeks.
+  Look      : navy sidebar on the left switches between Tasks, Projects, Snoozed, Reports and Settings
+              (Ctrl+Tab also works).
+  On Leave  : record leave for each weekday (Working / AM / PM / All day, with a note), or click All week.
+              Reports start with an ON LEAVE section.
+  Questions : a page for questions (with who to ask). Select one to write its answer in the pane on the right;
+              Space or Done marks it answered. Unanswered questions carry into a new week. Reports end with a
+              Questions section.
+  Repeating : pick Daily / Weekdays / Weekly / Every 2 weeks / Monthly / Yearly in the Repeat box when adding
+              (or right-click a task > Repeat). Marking it done adds the next one with the next due date;
+              un-ticking it takes that next one back if it hasn't been touched.
+  Shortcuts : Enter = add task, Space = done/undo, S = snooze menu, F2 / double-click = edit title, Delete = delete.
+              Right-click any task for all options (snooze, move to section, priority, due date...).
+#>
+
+Add-Type -AssemblyName System.Windows.Forms, System.Drawing, Microsoft.VisualBasic
+[System.Windows.Forms.Application]::EnableVisualStyles()
+
+# ---------------------------------------------------------------------
+#  Only one copy at a time (two copies saving the same file could overwrite each other's changes).
+#  Uses a named Windows mutex for your sign-in session; no admin needed.
+#  If a copy is already open, this one asks it to come to the front and then quits.
+# ---------------------------------------------------------------------
+$script:InstanceMutex = New-Object System.Threading.Mutex($false, 'Local\TaskManager.ps1.SingleInstance')
+$script:ShowSignal    = New-Object System.Threading.EventWaitHandle($false, [System.Threading.EventResetMode]::AutoReset, 'Local\TaskManager.ps1.Show')
+$owned = $false
+try { $owned = $script:InstanceMutex.WaitOne(0) }
+catch [System.Threading.AbandonedMutexException] { $owned = $true }   # an earlier copy crashed; take over
+if (-not $owned) {
+    [void]$script:ShowSignal.Set()
+    $script:ShowSignal.Dispose(); $script:InstanceMutex.Dispose()
+    return
+}
+
+$AppName          = 'Task Manager'
+$AppVersion       = '1.0'                                 # shown in the window title
+$AppTitle         = "$AppName v$AppVersion"
+$DataFile         = Join-Path $HOME 'TaskManager.json'
+$OldDataFile      = Join-Path $HOME 'PSTasks.json'          # name used by earlier versions
+$DefaultSections  = @('Focus', 'In progress', 'Waiting on others', 'Backlog')
+$script:Tasks     = New-Object System.Collections.ArrayList
+$script:Sections  = New-Object System.Collections.ArrayList
+$script:Projects  = New-Object System.Collections.ArrayList
+$script:Questions = New-Object System.Collections.ArrayList
+$script:Leave     = @{}                                      # the viewed week's leave: date (yyyy-MM-dd) -> @{ Part; Note }
+$script:Weeks     = @{}                                     # week key (Sunday, yyyy-MM-dd) -> that week's data
+$script:ViewWeek  = $null
+$script:ProjectComboIds = @()
+$script:SelectProjectId = $null
+$script:MainLists = New-Object System.Collections.ArrayList
+$script:Collapsed = @{}
+$script:GroupBy   = 'Section'
+$script:Settings  = @{ BriefingEnabled = $true; BriefingTime = '06:00'; LastBriefing = $null; DoubleClick = 'Rename'; SnoozeTime = '06:00' }
+$DoubleClickChoices = @('Rename', 'Mark done / undone', 'Edit details')
+$script:MenuSection = $null
+$script:OpenEmpty  = @{}                                  # empty sections opened by a click (this session only)
+$script:Reselect  = $null
+$MoveGlyphs       = [string][char]0x25B2 + '      ' + [string][char]0x25BC
+
+# =====================================================================
+#  Data
+# =====================================================================
+function ConvertTo-DateText($v, [switch]$WithTime) {
+    if ($null -eq $v -or "$v" -eq '') { return $null }
+    $fmt = if ($WithTime) { 'yyyy-MM-ddTHH:mm:ss' } else { 'yyyy-MM-dd' }
+    try { return ([datetime]$v).ToString($fmt) } catch { return $null }
+}
+
+function Repair-Task($t) {
+    foreach ($p in 'Id', 'Section', 'Priority', 'Due', 'Done', 'DoneDate', 'SnoozeUntil', 'Created', 'Notes', 'ProjectId', 'Repeat', 'NextId') {
+        if ($t.PSObject.Properties.Name -notcontains $p) { $t | Add-Member -NotePropertyName $p -NotePropertyValue $null }
+    }
+    if (-not $t.Id)       { $t.Id = [guid]::NewGuid().ToString() }
+    if (-not $t.Section)  { $t.Section = [string]$script:Sections[0] }
+    if (-not $t.Priority) { $t.Priority = 'Normal' }
+    $t.Done        = [bool]$t.Done
+    $t.Due         = ConvertTo-DateText $t.Due
+    $t.SnoozeUntil = ConvertTo-DateText $t.SnoozeUntil -WithTime
+    $t.DoneDate    = ConvertTo-DateText $t.DoneDate
+    $t.Created     = ConvertTo-DateText $t.Created
+    $t
+}
+
+function Repair-Project($p) {
+    foreach ($n in 'Id', 'Name', 'Status', 'Due', 'Notes', 'Created') {
+        if ($p.PSObject.Properties.Name -notcontains $n) { $p | Add-Member -NotePropertyName $n -NotePropertyValue $null }
+    }
+    if (-not $p.Id)     { $p.Id = [guid]::NewGuid().ToString() }
+    if (-not $p.Name)   { $p.Name = 'Untitled project' }
+    if (-not $p.Status) { $p.Status = 'Active' }
+    $p.Due = ConvertTo-DateText $p.Due
+    $p
+}
+
+# =====================================================================
+#  Weeks: every week (Sunday to Saturday) keeps its own sections, projects and tasks.
+#  $script:Tasks / $script:Sections / $script:Projects always point at the week being viewed.
+# =====================================================================
+function Get-WeekStart([datetime]$d) { $d.Date.AddDays(-[int]$d.DayOfWeek) }          # the Sunday of that week
+function Get-WeekKey([datetime]$d)   { (Get-WeekStart $d).ToString('yyyy-MM-dd') }
+function Get-ThisWeekKey             { Get-WeekKey (Get-Date) }
+
+function Format-WeekRange([string]$key) {
+    $s = [datetime]$key; $e = $s.AddDays(6)
+    if ($s.Month -eq $e.Month) { $s.ToString('MMM d') + ' - ' + $e.ToString('d, yyyy') }
+    elseif ($s.Year -eq $e.Year) { $s.ToString('MMM d') + ' - ' + $e.ToString('MMM d, yyyy') }
+    else { $s.ToString('MMM d, yyyy') + ' - ' + $e.ToString('MMM d, yyyy') }
+}
+
+function New-WeekData {
+    @{
+        Sections = New-Object System.Collections.ArrayList
+        Projects = New-Object System.Collections.ArrayList
+        Tasks    = New-Object System.Collections.ArrayList
+        Questions = New-Object System.Collections.ArrayList
+        Leave    = @{}                                                 # date -> @{ Part = 'AM' | 'PM' | 'All day'; Note }
+    }
+}
+
+# Work in a week (tasks, projects, questions). Leave on its own doesn't count, so planning leave
+# for a future week doesn't stop the new-week prompt from offering last week's work.
+function Test-WeekHasData($w) { $w -and ($w.Tasks.Count -or $w.Projects.Count -or $w.Questions.Count) }
+function Test-WeekHasLeave($w) { $w -and @($w.Leave.Values | Where-Object { $_.Part -or $_.Note }).Count }
+
+# A question: Title = the question, Notes = the answer (so search and previews work like tasks)
+function Repair-Question($q) {
+    foreach ($n in 'Id', 'Kind', 'Title', 'Ask', 'Notes', 'Answered', 'AnsweredDate', 'Created') {
+        if ($q.PSObject.Properties.Name -notcontains $n) { $q | Add-Member -NotePropertyName $n -NotePropertyValue $null }
+    }
+    if (-not $q.Id) { $q.Id = [guid]::NewGuid().ToString() }
+    $q.Kind = 'Question'
+    $q.Answered = [bool]$q.Answered
+    $q.AnsweredDate = ConvertTo-DateText $q.AnsweredDate
+    $q.Created = ConvertTo-DateText $q.Created
+    $q
+}
+
+# All questions across weeks (latest copy of each)
+function Get-QuestionPool {
+    $latest = @{}
+    foreach ($k in @($script:Weeks.Keys | Sort-Object)) { foreach ($q in $script:Weeks[$k].Questions) { $latest[[string]$q.Id] = $q } }
+    @($latest.Values)
+}
+
+# The nearest week (before $key, or failing that after it) that has any tasks or projects
+function Get-NearestWeekKey([string]$key, [switch]$BeforeOnly) {
+    $withData = @($script:Weeks.Keys | Where-Object { $_ -ne $key -and (Test-WeekHasData $script:Weeks[$_]) })
+    $before = @($withData | Where-Object { $_ -lt $key } | Sort-Object -Descending)
+    if ($before.Count) { return $before[0] }
+    if ($BeforeOnly) { return $null }
+    $after = @($withData | Where-Object { $_ -gt $key } | Sort-Object)
+    if ($after.Count) { return $after[0] }
+    $null
+}
+
+# Makes sure a week exists in memory. A new, empty week gets the section list of the nearest week.
+function Ensure-Week([string]$key) {
+    if ($script:Weeks.ContainsKey($key)) { return $script:Weeks[$key] }
+    $w = New-WeekData
+    $near = Get-NearestWeekKey $key
+    $src = if ($near) { $script:Weeks[$near].Sections } elseif ($script:Weeks.Count) { $script:Weeks[@($script:Weeks.Keys)[0]].Sections } else { $DefaultSections }
+    foreach ($s in $src) { [void]$w.Sections.Add([string]$s) }
+    if (-not $w.Sections.Count) { foreach ($s in $DefaultSections) { [void]$w.Sections.Add($s) } }
+    $script:Weeks[$key] = $w
+    $w
+}
+
+# Point the app's lists at a week's data (no screen refresh)
+function Use-Week([string]$key) {
+    $w = Ensure-Week $key
+    $script:ViewWeek = $key
+    $script:Tasks    = $w.Tasks
+    $script:Sections = $w.Sections
+    $script:Projects = $w.Projects
+    $script:Questions = $w.Questions
+    $script:Leave     = $w.Leave
+}
+
+# All tasks across weeks (up to and including $upTo when given), keeping only the latest copy of each task
+function Get-TaskPool([string]$upTo) {
+    $latest = @{}
+    foreach ($k in @($script:Weeks.Keys | Sort-Object)) {
+        if ($upTo -and $k -gt $upTo) { continue }
+        foreach ($t in $script:Weeks[$k].Tasks) { $latest[[string]$t.Id] = $t }
+    }
+    @($latest.Values)
+}
+
+# Tasks of the real current week (used by snooze wake-ups and the daily briefing)
+function Get-CurrentWeekTasks {
+    $k = Get-ThisWeekKey
+    if ($script:Weeks.ContainsKey($k)) { @($script:Weeks[$k].Tasks) } else { @() }
+}
+
+function Copy-Record($o) {
+    $h = [ordered]@{}
+    foreach ($p in $o.PSObject.Properties) { $h[$p.Name] = $p.Value }
+    [pscustomobject]$h
+}
+
+function Load-Data {
+    $script:Weeks = @{}; $script:Collapsed = @{}
+    $data = $null
+    # First run with the new file name: bring over tasks from the old file (kept as a backup)
+    if (-not (Test-Path $DataFile) -and (Test-Path $OldDataFile)) { Copy-Item -Path $OldDataFile -Destination $DataFile }
+    if (Test-Path $DataFile) {
+        $raw = Get-Content $DataFile -Raw
+        if ($raw -and $raw.Trim()) { $data = $raw | ConvertFrom-Json }
+    }
+
+    # Settings and view options
+    if ($null -ne $data -and -not ($data -is [array]) -and $data.PSObject.Properties.Name -contains 'Version') {
+        if ($data.Collapsed) { foreach ($p in $data.Collapsed.PSObject.Properties) { $script:Collapsed[$p.Name] = [bool]$p.Value } }
+        if ($data.GroupBy)   { $script:GroupBy = [string]$data.GroupBy }
+        if ($data.PSObject.Properties.Name -contains 'Settings' -and $data.Settings) {
+            foreach ($sp in $data.Settings.PSObject.Properties) { $script:Settings[$sp.Name] = $sp.Value }
+        }
+    }
+
+    # Gather raw week data: v3 files have Weeks; older files become this week
+    $rawWeeks = @()
+    if ($null -ne $data -and -not ($data -is [array]) -and $data.PSObject.Properties.Name -contains 'Weeks') {
+        foreach ($wp in $data.Weeks.PSObject.Properties) {
+            $qs = if ($wp.Value.PSObject.Properties.Name -contains 'Questions') { @($wp.Value.Questions) } else { @() }
+            $lv = @{}
+            if ($wp.Value.PSObject.Properties.Name -contains 'Leave' -and $wp.Value.Leave) {
+                foreach ($lp in $wp.Value.Leave.PSObject.Properties) {
+                    $lv[[string]$lp.Name] = @{ Part = [string]$lp.Value.Part; Note = [string]$lp.Value.Note }
+                }
+            }
+            $rawWeeks += @{ Key = [string]$wp.Name; Sections = @($wp.Value.Sections); Projects = @($wp.Value.Projects); Tasks = @($wp.Value.Tasks); Questions = $qs; Leave = $lv }
+        }
+    } elseif ($null -ne $data) {
+        # Older file: keep a backup copy before it's rewritten in the weekly format
+        $backup = Join-Path $HOME 'TaskManager.before-weeks.json'
+        if (-not (Test-Path $backup)) { Copy-Item -Path $DataFile -Destination $backup -ErrorAction SilentlyContinue }
+        if ($data -is [array] -or $data.PSObject.Properties.Name -notcontains 'Tasks') {
+            $rawWeeks += @{ Key = Get-ThisWeekKey; Sections = @(); Projects = @(); Tasks = @($data) }      # v1: plain list
+        } else {
+            $projects = if ($data.PSObject.Properties.Name -contains 'Projects') { @($data.Projects) } else { @() }
+            $rawWeeks += @{ Key = Get-ThisWeekKey; Sections = @($data.Sections); Projects = $projects; Tasks = @($data.Tasks) }
+        }
+    }
+
+    foreach ($rw in $rawWeeks) {
+        $w = New-WeekData
+        foreach ($s in $rw.Sections) { if ($s) { [void]$w.Sections.Add([string]$s) } }
+        if (-not $w.Sections.Count) { foreach ($s in $DefaultSections) { [void]$w.Sections.Add($s) } }
+        # Repair-Task falls back to the first section of the week being repaired
+        $script:Sections = $w.Sections
+        foreach ($p in $rw.Projects) { if ($p) { [void]$w.Projects.Add((Repair-Project $p)) } }
+        foreach ($t in $rw.Tasks) {
+            if ($null -eq $t) { continue }
+            $t = Repair-Task $t
+            if ($w.Sections -notcontains $t.Section) { [void]$w.Sections.Add([string]$t.Section) }
+            [void]$w.Tasks.Add($t)
+        }
+        foreach ($q in @($rw.Questions)) { if ($q) { [void]$w.Questions.Add((Repair-Question $q)) } }
+        if ($rw.Leave) { foreach ($dk in @($rw.Leave.Keys)) { $w.Leave[$dk] = $rw.Leave[$dk] } }
+        $script:Weeks[$rw.Key] = $w
+    }
+    # One-time fix: questions that already have an answer written count as answered
+    if (-not $script:Settings.AnsweredFix) {
+        foreach ($w in @($script:Weeks.Values)) {
+            foreach ($q in $w.Questions) {
+                if (-not $q.Answered -and ([string]$q.Notes).Trim()) { $q.Answered = $true; $q.AnsweredDate = (Get-Date).ToString('yyyy-MM-dd') }
+            }
+        }
+        $script:Settings.AnsweredFix = $true
+    }
+    # One-time fix: if a task was finished in an earlier week after it had been carried forward,
+    # close the carried copies too (so it doesn't keep showing as open in later weeks)
+    if (-not $script:Settings.CopySyncFix) {
+        foreach ($k in @($script:Weeks.Keys | Sort-Object)) {
+            foreach ($t in @($script:Weeks[$k].Tasks | Where-Object { $_.Done })) {
+                foreach ($k2 in @($script:Weeks.Keys)) {
+                    if ($k2 -le $k) { continue }
+                    foreach ($x in $script:Weeks[$k2].Tasks) {
+                        if ($x.Id -eq $t.Id -and -not $x.Done) { $x.Done = $true; $x.DoneDate = $t.DoneDate; $x.SnoozeUntil = $null; $x.NextId = $t.NextId }
+                    }
+                }
+            }
+        }
+        $script:Settings.CopySyncFix = $true
+    }
+}
+
+function Save-Data {
+    $weeks = [ordered]@{}
+    $thisWeek = Get-ThisWeekKey
+    foreach ($k in @($script:Weeks.Keys | Sort-Object)) {
+        $w = $script:Weeks[$k]
+        # Empty weeks you only browsed to aren't saved (this week and the one on screen always are)
+        if (-not (Test-WeekHasData $w) -and -not (Test-WeekHasLeave $w) -and $k -ne $thisWeek -and $k -ne $script:ViewWeek) { continue }
+        $leaveOut = [ordered]@{}
+        foreach ($dk in @($w.Leave.Keys | Sort-Object)) {
+            $e = $w.Leave[$dk]
+            if ($e.Part -or $e.Note) { $leaveOut[$dk] = [ordered]@{ Part = [string]$e.Part; Note = [string]$e.Note } }
+        }
+        $weeks[$k] = [ordered]@{ Sections = @($w.Sections); Projects = @($w.Projects); Tasks = @($w.Tasks); Questions = @($w.Questions); Leave = $leaveOut }
+    }
+    $obj = [ordered]@{
+        Version   = 3
+        GroupBy   = $script:GroupBy
+        Settings  = $script:Settings
+        Collapsed = $script:Collapsed
+        Weeks     = $weeks
+    }
+    # Write to a temporary file first, then swap it in, so a crash mid-save can't leave a half-written file
+    $tmp = "$DataFile.tmp"
+    $json = ConvertTo-Json -InputObject $obj -Depth 10
+    Set-Content -Path $tmp -Value $json -Encoding UTF8
+    try { Move-Item -Path $tmp -Destination $DataFile -Force -ErrorAction Stop }
+    catch {   # file briefly locked (e.g. by antivirus or sync): write directly instead
+        Set-Content -Path $DataFile -Value $json -Encoding UTF8
+        Remove-Item -Path $tmp -ErrorAction SilentlyContinue
+    }
+}
+
+function Get-TaskStatus($t) {
+    if ($t.Done) { return 'Done' }
+    if ($t.Due) {
+        $d = [datetime]$t.Due; $today = (Get-Date).Date
+        if ($d -lt $today) { return 'Overdue' }
+        if ($d -eq $today) { return 'Due today' }
+    }
+    'Open'
+}
+
+function Get-DueBucket($t) {
+    if (-not $t.Due) { return 'No due date' }
+    $d = [datetime]$t.Due; $today = (Get-Date).Date
+    if ($d -lt $today) { 'Overdue' }
+    elseif ($d -eq $today) { 'Today' }
+    elseif ($d -le $today.AddDays(7)) { 'Next 7 days' }
+    else { 'Later' }
+}
+
+function Test-Snoozed($t) { ([bool]$t.SnoozeUntil) -and (-not $t.Done) }
+
+function Test-Match($t) {
+    $q = $search.Text.Trim()
+    (-not $q) -or ([string]$t.Title).IndexOf($q, [StringComparison]::OrdinalIgnoreCase) -ge 0 -or
+                  ([string]$t.Notes).IndexOf($q, [StringComparison]::OrdinalIgnoreCase) -ge 0
+}
+
+function Get-RowTitle($t) { [string]$t.Title }
+
+# One-line summary of a task's details: non-empty lines joined with " / "
+function Get-InlineDetails($t) {
+    $lines = @(([string]$t.Notes) -split "`r?`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    $s = $lines -join '  /  '
+    if ($s.Length -gt 300) { $s = $s.Substring(0, 300) }
+    $s
+}
+
+function Get-NotePreview($t) {
+    $n = ([string]$t.Notes).Trim()
+    if ($n.Length -gt 300) { $n = $n.Substring(0, 297) + '...' }
+    $n
+}
+
+function Sort-Tasks($items) {
+    $rank = @{ Critical = 0; High = 1; Normal = 2; Low = 3 }
+    $items | Sort-Object @{ Expression = { if ($_.Due) { [datetime]$_.Due } else { [datetime]::MaxValue } } },
+                         @{ Expression = { $rank[[string]$_.Priority] } },
+                         @{ Expression = { [string]$_.Title } }
+}
+
+# =====================================================================
+#  Form and shared pieces
+# =====================================================================
+$form = New-Object System.Windows.Forms.Form
+$form.Text          = $AppTitle
+$form.Size          = New-Object System.Drawing.Size(1320, 680)
+$form.MinimumSize   = New-Object System.Drawing.Size(1060, 440)
+$form.BackColor     = [System.Drawing.Color]::White
+$form.StartPosition = 'CenterScreen'
+$form.Font          = New-Object System.Drawing.Font('Segoe UI', 9.5)
+$form.KeyPreview    = $true
+
+$boldFont   = New-Object System.Drawing.Font($form.Font, [System.Drawing.FontStyle]::Bold)
+$strikeFont = New-Object System.Drawing.Font($form.Font, [System.Drawing.FontStyle]::Strikeout)
+$RowHeight  = [Math]::Max(22, $form.Font.Height + 6)
+$rowImages  = New-Object System.Windows.Forms.ImageList
+$rowImages.ImageSize = New-Object System.Drawing.Size(1, $RowHeight)    # fixes row height so sections size exactly
+
+$tray = New-Object System.Windows.Forms.NotifyIcon
+$tray.Icon    = [System.Drawing.SystemIcons]::Information
+$tray.Text    = $AppTitle
+$tray.Visible = $true
+$tray.Add_DoubleClick({ $form.WindowState = 'Normal'; $form.Activate() })
+
+function Show-Notice([string]$title, [string]$text) {
+    if (-not $text) { return }
+    if ($text.Length -gt 250) { $text = $text.Substring(0, 247) + '...' }
+    $tray.BalloonTipTitle = $title
+    $tray.BalloonTipText  = $text
+    $tray.ShowBalloonTip(6000)
+}
+
+# Deferred refresh: rebuilding controls inside their own events is unsafe, so refresh a moment later
+$refreshTimer = New-Object System.Windows.Forms.Timer
+$refreshTimer.Interval = 15
+$refreshTimer.Add_Tick({ $refreshTimer.Stop(); Refresh-All })
+function Request-Refresh { $refreshTimer.Stop(); $refreshTimer.Start() }
+
+# =====================================================================
+#  Top bar: add a task
+# =====================================================================
+# ---------- Theme: navy sidebar, white flat toolbars ----------
+$navBack    = [System.Drawing.Color]::FromArgb(30, 42, 61)
+$navHover   = [System.Drawing.Color]::FromArgb(38, 54, 79)
+$navSel     = [System.Drawing.Color]::FromArgb(47, 69, 102)
+$navFore    = [System.Drawing.Color]::FromArgb(199, 208, 221)
+$navAccent  = [System.Drawing.Color]::FromArgb(90, 169, 255)
+$lineColor  = [System.Drawing.Color]::FromArgb(226, 232, 240)
+$btnBorder  = [System.Drawing.Color]::FromArgb(203, 213, 225)
+$btnHover   = [System.Drawing.Color]::FromArgb(241, 245, 249)
+$secBack    = [System.Drawing.Color]::FromArgb(241, 245, 249)
+$subBack    = [System.Drawing.Color]::FromArgb(248, 250, 252)
+$secAccent  = [System.Drawing.Color]::FromArgb(59, 130, 246)
+$subAccent  = [System.Drawing.Color]::FromArgb(147, 197, 253)
+$emptyAccent = [System.Drawing.Color]::FromArgb(203, 213, 225)
+$secText    = [System.Drawing.Color]::FromArgb(30, 41, 59)
+
+function Set-FlatButton($b, [switch]$Primary) {
+    $b.FlatStyle = 'Flat'; $b.UseVisualStyleBackColor = $false; $b.Height = 28
+    $b.Cursor = [System.Windows.Forms.Cursors]::Hand
+    if ($Primary) {
+        $b.BackColor = $navBack; $b.ForeColor = [System.Drawing.Color]::White
+        $b.FlatAppearance.BorderSize = 0
+        $b.FlatAppearance.MouseOverBackColor = $navSel; $b.FlatAppearance.MouseDownBackColor = $navHover
+    } else {
+        $b.BackColor = [System.Drawing.Color]::White; $b.ForeColor = $secText
+        $b.FlatAppearance.BorderColor = $btnBorder
+        $b.FlatAppearance.MouseOverBackColor = $btnHover; $b.FlatAppearance.MouseDownBackColor = $secBack
+    }
+}
+
+# A hairline along one edge of a toolbar
+function Add-EdgeLine($ctrl, [string]$edge) {
+    $ctrl.Tag = $edge
+    $ctrl.Add_Paint({
+        $pen = New-Object System.Drawing.Pen($lineColor)
+        $y = if ($this.Tag -eq 'Bottom') { $this.Height - 1 } else { 0 }
+        $_.Graphics.DrawLine($pen, 0, $y, $this.Width, $y)
+        $pen.Dispose()
+    })
+    $ctrl.Add_Resize({ $this.Invalidate() })
+}
+
+$top = New-Object System.Windows.Forms.FlowLayoutPanel
+$top.Dock = 'Top'; $top.Height = 46; $top.Padding = '10,9,6,0'; $top.WrapContents = $false
+$top.BackColor = [System.Drawing.Color]::White
+Add-EdgeLine $top 'Bottom'
+
+$titleBox = New-Object System.Windows.Forms.TextBox
+$titleBox.Width = 250
+
+$sectionBox = New-Object System.Windows.Forms.ComboBox
+$sectionBox.DropDownStyle = 'DropDownList'; $sectionBox.Width = 140
+
+$prio = New-Object System.Windows.Forms.ComboBox
+$prio.DropDownStyle = 'DropDownList'; $prio.Width = 80
+[void]$prio.Items.AddRange(@('Critical', 'High', 'Normal', 'Low')); $prio.SelectedItem = 'Normal'
+
+$duePicker = New-Object System.Windows.Forms.DateTimePicker
+$duePicker.Format = 'Short'; $duePicker.Width = 125
+$duePicker.ShowCheckBox = $true; $duePicker.Checked = $false        # tick the box to set a due date
+
+$projectBox = New-Object System.Windows.Forms.ComboBox
+$projectBox.DropDownStyle = 'DropDownList'; $projectBox.Width = 140; $projectBox.DropDownWidth = 260
+
+$addBtn = New-Object System.Windows.Forms.Button
+$addBtn.Text = 'Add'; $addBtn.Width = 70
+Set-FlatButton $addBtn -Primary
+
+$addSectionBtn = New-Object System.Windows.Forms.Button
+$addSectionBtn.Text = 'Sections...'; $addSectionBtn.Width = 90
+Set-FlatButton $addSectionBtn
+
+$RepeatChoices = @('Does not repeat', 'Daily', 'Weekdays', 'Weekly', 'Every 2 weeks', 'Monthly', 'Yearly')
+$repeatBox = New-Object System.Windows.Forms.ComboBox
+$repeatBox.DropDownStyle = 'DropDownList'; $repeatBox.Width = 125
+[void]$repeatBox.Items.AddRange($RepeatChoices); $repeatBox.SelectedIndex = 0
+$repeatBox.Add_SelectedIndexChanged({                    # a repeating task needs a due date: default to today
+    if ($repeatBox.SelectedIndex -gt 0 -and -not $duePicker.Checked) { $duePicker.Value = (Get-Date).Date; $duePicker.Checked = $true }
+})
+
+$top.Controls.AddRange(@($titleBox, $sectionBox, $projectBox, $prio, $duePicker, $repeatBox, $addBtn, $addSectionBtn))
+
+# =====================================================================
+#  Bottom bar: actions, grouping, filter
+# =====================================================================
+$bottom = New-Object System.Windows.Forms.FlowLayoutPanel
+$bottom.Dock = 'Bottom'; $bottom.Height = 44; $bottom.Padding = '10,8,6,0'; $bottom.WrapContents = $false
+$bottom.BackColor = [System.Drawing.Color]::White
+Add-EdgeLine $bottom 'Top'
+
+function New-BarButton($text, $width) {
+    $b = New-Object System.Windows.Forms.Button
+    $b.Text = $text; $b.Width = $width
+    Set-FlatButton $b
+    $b
+}
+$doneBtn     = New-BarButton 'Done / Undo' 95
+$snoozeBtn   = New-BarButton ('Snooze ' + [char]0x25BE) 80
+$unsnoozeBtn = New-BarButton 'Unsnooze' 80
+$delBtn      = New-BarButton 'Delete' 65
+
+$groupLbl = New-Object System.Windows.Forms.Label
+$groupLbl.Text = 'Group by:'; $groupLbl.AutoSize = $true; $groupLbl.Margin = '14,7,0,0'
+$groupBox = New-Object System.Windows.Forms.ComboBox
+$groupBox.DropDownStyle = 'DropDownList'; $groupBox.Width = 95
+[void]$groupBox.Items.AddRange(@('Section', 'Due date'))
+
+$showDone = New-Object System.Windows.Forms.CheckBox
+$showDone.Text = 'Show completed'; $showDone.AutoSize = $true; $showDone.Margin = '10,6,6,0'
+
+$showSnoozed = New-Object System.Windows.Forms.CheckBox
+$showSnoozed.Text = 'Show snoozed'; $showSnoozed.AutoSize = $true; $showSnoozed.Margin = '4,6,6,0'
+$showSnoozed.Checked = $false                                                   # off by default
+
+$searchLbl = New-Object System.Windows.Forms.Label
+$searchLbl.Text = 'Search:'; $searchLbl.AutoSize = $true; $searchLbl.Margin = '6,7,0,0'
+$search = New-Object System.Windows.Forms.TextBox
+$search.Width = 240
+
+$bottom.Controls.AddRange(@($doneBtn, $snoozeBtn, $unsnoozeBtn, $delBtn, $groupLbl, $groupBox, $showDone, $showSnoozed, $searchLbl, $search))
+
+$statusBar   = New-Object System.Windows.Forms.StatusStrip
+$statusLabel = New-Object System.Windows.Forms.ToolStripStatusLabel
+[void]$statusBar.Items.Add($statusLabel)
+
+# =====================================================================
+#  Tabs
+# =====================================================================
+$tabs      = New-Object System.Windows.Forms.TabControl
+$tabs.Dock = 'Fill'
+
+# Custom-drawn tabs so they stand out: bigger, bold, selected tab in solid blue, others in grey
+$tabFont        = New-Object System.Drawing.Font('Segoe UI', 10, [System.Drawing.FontStyle]::Bold)
+$tabSelBack     = [System.Drawing.Color]::FromArgb(0, 95, 184)
+$tabSelFore     = [System.Drawing.Color]::White
+$tabBack        = [System.Drawing.Color]::FromArgb(214, 219, 227)
+$tabFore        = [System.Drawing.Color]::FromArgb(25, 25, 25)
+$tabEdge        = [System.Drawing.Color]::FromArgb(160, 168, 180)
+$tabs.DrawMode  = 'OwnerDrawFixed'
+$tabs.SizeMode  = 'Fixed'
+$tabs.ItemSize  = New-Object System.Drawing.Size(135, 32)
+$tabs.Add_DrawItem({
+    param($src, $e)
+    $page     = $tabs.TabPages[$e.Index]
+    $selected = $e.Index -eq $tabs.SelectedIndex
+    $rect     = $e.Bounds
+    $back     = if ($selected) { $tabSelBack } else { $tabBack }
+    $fore     = if ($selected) { $tabSelFore } else { $tabFore }
+
+    $brush = New-Object System.Drawing.SolidBrush($back)
+    $e.Graphics.FillRectangle($brush, $rect)
+    $brush.Dispose()
+    if (-not $selected) {
+        $pen = New-Object System.Drawing.Pen($tabEdge)
+        $e.Graphics.DrawRectangle($pen, $rect.X, $rect.Y, $rect.Width - 1, $rect.Height - 1)
+        $pen.Dispose()
+    }
+    $flags = [System.Windows.Forms.TextFormatFlags]'HorizontalCenter, VerticalCenter, SingleLine, EndEllipsis'
+    [System.Windows.Forms.TextRenderer]::DrawText($e.Graphics, $page.Text, $tabFont, $rect, $fore, $flags)
+})
+$mainTab   = New-Object System.Windows.Forms.TabPage
+$mainTab.Text = 'Tasks'
+$snoozeTab = New-Object System.Windows.Forms.TabPage
+$snoozeTab.Text = 'Snoozed'
+$projTab   = New-Object System.Windows.Forms.TabPage
+$projTab.Text = 'Projects'
+$reportTab = New-Object System.Windows.Forms.TabPage
+$reportTab.Text = 'Reports'
+$settingsTab = New-Object System.Windows.Forms.TabPage
+$settingsTab.Text = 'Settings'
+$questionTab = New-Object System.Windows.Forms.TabPage
+$questionTab.Text = 'Questions'
+$leaveTab = New-Object System.Windows.Forms.TabPage
+$leaveTab.Text = 'On Leave'
+$tabs.TabPages.AddRange(@($mainTab, $projTab, $questionTab, $leaveTab, $snoozeTab, $reportTab, $settingsTab))
+
+# Main tab: a fixed column header on top, then a scrolling stack of collapsible sections
+$mainFlow = New-Object System.Windows.Forms.FlowLayoutPanel
+$mainFlow.Dock = 'Fill'; $mainFlow.FlowDirection = 'TopDown'; $mainFlow.WrapContents = $false
+$mainFlow.AutoScroll = $true; $mainFlow.BackColor = [System.Drawing.SystemColors]::Window
+
+$colHeaderPanel = New-Object System.Windows.Forms.Panel
+$colHeaderPanel.Dock = 'Top'; $colHeaderPanel.Height = $form.Font.Height + 9
+$colHeader = New-Object System.Windows.Forms.ListView
+$colHeader.View = 'Details'; $colHeader.HeaderStyle = 'Nonclickable'; $colHeader.BorderStyle = 'None'
+$colHeader.Location = New-Object System.Drawing.Point(3, 0); $colHeader.Height = 80; $colHeader.TabStop = $false
+$colHeaderPanel.Controls.Add($colHeader)
+
+$mainTab.Controls.Add($mainFlow)
+$mainTab.Controls.Add($colHeaderPanel)
+
+# Snoozed tab: one list
+$SnoozeCols = @(@{ Name = 'Task'; Width = 0 }, @{ Name = 'Section'; Width = 130 }, @{ Name = 'Snoozed until'; Width = 160 }, @{ Name = 'Due'; Width = 95 })
+$snoozeList = New-Object System.Windows.Forms.ListView
+$snoozeList.Dock = 'Fill'; $snoozeList.View = 'Details'; $snoozeList.FullRowSelect = $true
+$snoozeList.HideSelection = $false; $snoozeList.HeaderStyle = 'Nonclickable'; $snoozeList.SmallImageList = $rowImages
+foreach ($c in $SnoozeCols) { [void]$snoozeList.Columns.Add($c.Name, 100) }
+$snoozeTab.Controls.Add($snoozeList)
+
+# Projects tab: toolbar, list of projects on top, the selected project's tasks below
+$ProjCols     = @(@{ Name = 'Project'; Width = 0 }, @{ Name = 'Status'; Width = 100 }, @{ Name = 'Progress'; Width = 150 },
+                  @{ Name = 'Due'; Width = 120 }, @{ Name = 'Next task due'; Width = 230 })
+$ProjTaskCols = @(@{ Name = 'Task'; Width = 0 }, @{ Name = 'Section'; Width = 160 }, @{ Name = 'Priority'; Width = 75 },
+                  @{ Name = 'Due'; Width = 95 }, @{ Name = 'Status'; Width = 90 })
+
+$projBar = New-Object System.Windows.Forms.FlowLayoutPanel
+$projBar.Dock = 'Top'; $projBar.Height = 36; $projBar.Padding = '2,4,2,0'; $projBar.WrapContents = $false
+$newProjBtn     = New-BarButton 'New project...' 105
+$editProjBtn    = New-BarButton 'Edit project...' 105
+$delProjBtn     = New-BarButton 'Delete project' 105
+$addToProjBtn   = New-BarButton 'Add task to project' 140
+$showDoneProj   = New-Object System.Windows.Forms.CheckBox
+$showDoneProj.Text = 'Show completed projects'; $showDoneProj.AutoSize = $true; $showDoneProj.Margin = '12,6,6,0'
+$projBar.Controls.AddRange(@($newProjBtn, $editProjBtn, $delProjBtn, $addToProjBtn, $showDoneProj))
+
+$projSplit = New-Object System.Windows.Forms.SplitContainer
+$projSplit.Dock = 'Fill'; $projSplit.Orientation = 'Horizontal'
+
+$projList = New-Object System.Windows.Forms.ListView
+$projList.Dock = 'Fill'; $projList.View = 'Details'; $projList.FullRowSelect = $true; $projList.MultiSelect = $false
+$projList.HideSelection = $false; $projList.HeaderStyle = 'Nonclickable'; $projList.SmallImageList = $rowImages
+$projList.ShowItemToolTips = $true
+foreach ($c in $ProjCols) { [void]$projList.Columns.Add($c.Name, 100) }
+$projSplit.Panel1.Controls.Add($projList)
+
+$projTaskLbl = New-Object System.Windows.Forms.Label
+$projTaskLbl.Dock = 'Top'; $projTaskLbl.Height = 26; $projTaskLbl.TextAlign = 'MiddleLeft'; $projTaskLbl.Font = $boldFont
+$projTaskList = New-Object System.Windows.Forms.ListView
+$projTaskList.Dock = 'Fill'; $projTaskList.View = 'Details'; $projTaskList.FullRowSelect = $true
+$projTaskList.HideSelection = $false; $projTaskList.HeaderStyle = 'Nonclickable'; $projTaskList.SmallImageList = $rowImages
+foreach ($c in $ProjTaskCols) { [void]$projTaskList.Columns.Add($c.Name, 100) }
+$projSplit.Panel2.Controls.Add($projTaskList)
+$projSplit.Panel2.Controls.Add($projTaskLbl)
+
+$projTab.Controls.Add($projSplit)
+$projTab.Controls.Add($projBar)
+
+# Reports tab: period picker, summary, and a grouped list of completed / open tasks
+$ReportCols = @(@{ Name = 'Task'; Width = 0 }, @{ Name = 'Project'; Width = 120 }, @{ Name = 'Section'; Width = 130 },
+                @{ Name = 'Priority'; Width = 70 }, @{ Name = 'Due'; Width = 90 }, @{ Name = 'Status'; Width = 180 },
+                @{ Name = 'Added'; Width = 85 })
+
+$reportBar = New-Object System.Windows.Forms.FlowLayoutPanel
+$reportBar.Dock = 'Top'; $reportBar.Padding = '2,4,2,2'; $reportBar.WrapContents = $true
+$reportBar.AutoSize = $true; $reportBar.AutoSizeMode = 'GrowAndShrink'          # wraps to two rows if the window is narrow
+$periodLbl = New-Object System.Windows.Forms.Label
+$periodLbl.Text = 'Period:'; $periodLbl.AutoSize = $true; $periodLbl.Margin = '4,7,0,0'
+$periodBox = New-Object System.Windows.Forms.ComboBox
+$periodBox.DropDownStyle = 'DropDownList'; $periodBox.Width = 110
+[void]$periodBox.Items.AddRange(@('Today', 'This week', 'Last week', 'This month', 'Last month', 'This year')); $periodBox.SelectedItem = 'This week'
+$onlyDone = New-Object System.Windows.Forms.CheckBox
+$onlyDone.Text = 'Only show completed'; $onlyDone.AutoSize = $true; $onlyDone.Margin = '12,6,12,0'
+$reportGroupLbl = New-Object System.Windows.Forms.Label
+$reportGroupLbl.Text = 'Group by:'; $reportGroupLbl.AutoSize = $true; $reportGroupLbl.Margin = '4,7,0,0'
+$reportGroupBox = New-Object System.Windows.Forms.ComboBox
+$reportGroupBox.DropDownStyle = 'DropDownList'; $reportGroupBox.Width = 130
+[void]$reportGroupBox.Items.AddRange(@('Sections', 'Completed / Open')); $reportGroupBox.SelectedIndex = 0
+$reportDetailsLbl = New-Object System.Windows.Forms.Label
+$reportDetailsLbl.Text = 'Details:'; $reportDetailsLbl.AutoSize = $true; $reportDetailsLbl.Margin = '4,7,0,0'
+$reportDetailsBox = New-Object System.Windows.Forms.ComboBox
+$reportDetailsBox.DropDownStyle = 'DropDownList'; $reportDetailsBox.Width = 100
+[void]$reportDetailsBox.Items.AddRange(@("Don't show", 'Partial', 'Full')); $reportDetailsBox.SelectedIndex = 1
+$copyReportBtn   = New-BarButton 'Copy report' 95
+$exportReportBtn = New-BarButton 'Export CSV...' 100
+$reportBar.Controls.AddRange(@($periodLbl, $periodBox, $reportGroupLbl, $reportGroupBox, $reportDetailsLbl, $reportDetailsBox,
+                               $onlyDone, $copyReportBtn, $exportReportBtn))
+
+$reportSummary = New-Object System.Windows.Forms.Label
+$reportSummary.Dock = 'Top'; $reportSummary.Height = 62; $reportSummary.Padding = '6,4,6,0'
+
+$reportList = New-Object System.Windows.Forms.ListView
+$reportList.Dock = 'Fill'; $reportList.View = 'Details'; $reportList.FullRowSelect = $true
+$reportList.HideSelection = $false; $reportList.HeaderStyle = 'Nonclickable'; $reportList.SmallImageList = $rowImages
+$reportList.ShowGroups = $true
+foreach ($c in $ReportCols) { [void]$reportList.Columns.Add($c.Name, 100) }
+
+$reportTab.Controls.Add($reportList)
+$reportTab.Controls.Add($reportSummary)
+$reportTab.Controls.Add($reportBar)
+
+# Questions page: add bar on top, list below; the answer is typed in the details pane on the right
+$QuestionCols = @(@{ Name = 'Question'; Width = 0 }, @{ Name = 'Who to ask'; Width = 140 }, @{ Name = 'Status'; Width = 90 },
+                  @{ Name = 'Asked'; Width = 85 }, @{ Name = 'Answered'; Width = 90 })
+$qBar = New-Object System.Windows.Forms.FlowLayoutPanel
+$qBar.Dock = 'Top'; $qBar.Height = 40; $qBar.Padding = '2,6,2,0'; $qBar.WrapContents = $false
+$qText = New-Object System.Windows.Forms.TextBox
+$qText.Width = 360
+$qAskLbl = New-Object System.Windows.Forms.Label
+$qAskLbl.Text = 'Who to ask:'; $qAskLbl.AutoSize = $true; $qAskLbl.Margin = '10,7,0,0'
+$qAsk = New-Object System.Windows.Forms.TextBox
+$qAsk.Width = 150
+$qAddBtn = New-BarButton 'Add question' 110
+Set-FlatButton $qAddBtn -Primary
+$qShowAnswered = New-Object System.Windows.Forms.CheckBox
+$qShowAnswered.Text = 'Show answered'; $qShowAnswered.AutoSize = $true; $qShowAnswered.Margin = '12,7,6,0'
+$qShowAnswered.Checked = $true
+$qAsk.Width = 130
+$qBar.Controls.AddRange(@($qText, $qAskLbl, $qAsk, $qAddBtn))
+# The question box takes whatever width is left on the row
+$qBar.Add_Resize({
+    $used = $qAskLbl.Width + $qAsk.Width + $qAddBtn.Width + 60
+    $qText.Width = [Math]::Max(160, $qBar.ClientSize.Width - $used)
+})
+
+# Second row: a short hint on the left, "Show answered" on the right
+$qRow2 = New-Object System.Windows.Forms.Panel
+$qRow2.Dock = 'Top'; $qRow2.Height = 28
+$qShowAnswered.Dock = 'Right'; $qShowAnswered.AutoSize = $true; $qShowAnswered.Margin = '0'; $qShowAnswered.Padding = '0,4,8,0'
+$qHint = New-Object System.Windows.Forms.Label
+$qHint.Dock = 'Fill'; $qHint.Padding = '4,0,0,0'; $qHint.TextAlign = 'MiddleLeft'; $qHint.AutoEllipsis = $true
+$qHint.ForeColor = [System.Drawing.Color]::FromArgb(110, 120, 135)
+$qHint.Text = 'Press Enter to add. Select a question to write its answer on the right.'
+$qRow2.Controls.Add($qHint)
+$qRow2.Controls.Add($qShowAnswered)
+
+$questionList = New-Object System.Windows.Forms.ListView
+$questionList.Dock = 'Fill'; $questionList.View = 'Details'; $questionList.FullRowSelect = $true
+$questionList.HideSelection = $false; $questionList.HeaderStyle = 'Nonclickable'; $questionList.SmallImageList = $rowImages
+$questionList.ShowItemToolTips = $true
+foreach ($c in $QuestionCols) { [void]$questionList.Columns.Add($c.Name, 100) }
+
+$questionTab.Controls.Add($questionList)
+$questionTab.Controls.Add($qRow2)
+$questionTab.Controls.Add($qBar)
+
+# On Leave page: one row per weekday (Mon-Fri) with Working / AM / PM / All day and a note
+$LeaveParts = @('Working', 'AM', 'PM', 'All day')
+$leaveHead = New-Object System.Windows.Forms.Label
+$leaveHead.Dock = 'Top'; $leaveHead.Height = 40; $leaveHead.Padding = '6,10,0,0'
+$leaveHead.Font = New-Object System.Drawing.Font('Segoe UI', 12, [System.Drawing.FontStyle]::Bold)
+$leaveBar = New-Object System.Windows.Forms.FlowLayoutPanel
+$leaveBar.Dock = 'Top'; $leaveBar.Height = 40; $leaveBar.Padding = '4,4,2,0'; $leaveBar.WrapContents = $false
+$leaveAllBtn   = New-BarButton 'All week' 90
+Set-FlatButton $leaveAllBtn -Primary
+$leaveClearBtn = New-BarButton 'Clear week' 95
+$leaveReasonLbl = New-Object System.Windows.Forms.Label
+$leaveReasonLbl.Text = 'Note for all week:'; $leaveReasonLbl.AutoSize = $true; $leaveReasonLbl.Margin = '12,7,0,0'
+$leaveReason = New-Object System.Windows.Forms.TextBox
+$leaveReason.Width = 200
+$leaveBar.Controls.AddRange(@($leaveAllBtn, $leaveClearBtn, $leaveReasonLbl, $leaveReason))
+
+$leaveGrid = New-Object System.Windows.Forms.Panel
+$leaveGrid.Dock = 'Fill'; $leaveGrid.AutoScroll = $true; $leaveGrid.BackColor = [System.Drawing.Color]::White
+$leaveTotal = New-Object System.Windows.Forms.Label
+$leaveTotal.Dock = 'Bottom'; $leaveTotal.Height = 34; $leaveTotal.Padding = '8,0,0,0'; $leaveTotal.TextAlign = 'MiddleLeft'
+$leaveTotal.Font = $boldFont; $leaveTotal.ForeColor = $secText
+
+# Column headings
+foreach ($h in @(@('Day', 12), @('Working', 140), @('AM', 230), @('PM', 290), @('All day', 350), @('Note', 450))) {
+    $l = New-Object System.Windows.Forms.Label
+    $l.Text = $h[0]; $l.AutoSize = $true; $l.Location = New-Object System.Drawing.Point($h[1], 10)
+    $l.ForeColor = [System.Drawing.Color]::FromArgb(100, 110, 125)
+    $leaveGrid.Controls.Add($l)
+}
+$script:LeaveRows = @()
+$script:LoadingLeave = $false
+for ($i = 1; $i -le 5; $i++) {                                         # Monday (1) to Friday (5) of the week
+    $row = New-Object System.Windows.Forms.Panel
+    $row.Location = New-Object System.Drawing.Point(4, (34 + ($i - 1) * 46)); $row.Size = New-Object System.Drawing.Size(740, 40)
+    $row.BackColor = if ($i % 2) { $subBack } else { [System.Drawing.Color]::White }
+    $day = New-Object System.Windows.Forms.Label
+    $day.Location = New-Object System.Drawing.Point(8, 10); $day.Size = New-Object System.Drawing.Size(120, 22); $day.Font = $boldFont
+    $row.Controls.Add($day)
+    $radios = @{}
+    $xs = @{ 'Working' = 138; 'AM' = 228; 'PM' = 288; 'All day' = 348 }
+    foreach ($part in $LeaveParts) {
+        $rb = New-Object System.Windows.Forms.RadioButton
+        $rb.Text = ''; $rb.AutoSize = $true; $rb.Location = New-Object System.Drawing.Point($xs[$part], 12)
+        $rb.Tag = @{ Offset = $i; Part = $part }
+        $rb.Add_CheckedChanged({ if ($this.Checked -and -not $script:LoadingLeave) { Set-LeaveDay $this.Tag.Offset $this.Tag.Part } })
+        $row.Controls.Add($rb); $radios[$part] = $rb
+    }
+    $note = New-Object System.Windows.Forms.TextBox
+    $note.Location = New-Object System.Drawing.Point(446, 8); $note.Width = 280; $note.Tag = $i
+    $note.Add_TextChanged({ if (-not $script:LoadingLeave) { Set-LeaveNote $this.Tag $this.Text } })
+    $row.Controls.Add($note)
+    $leaveGrid.Controls.Add($row)
+    $script:LeaveRows += @{ Offset = $i; Day = $day; Radios = $radios; Note = $note }
+}
+
+$leaveTab.Controls.Add($leaveGrid)
+$leaveTab.Controls.Add($leaveTotal)
+$leaveTab.Controls.Add($leaveBar)
+$leaveTab.Controls.Add($leaveHead)
+
+# Settings tab
+$settingsTab.BackColor = [System.Drawing.SystemColors]::Window
+$settingsTab.AutoScroll = $true
+$grpBrief = New-Object System.Windows.Forms.GroupBox
+$grpBrief.Text = 'Daily briefing'; $grpBrief.Font = $boldFont
+$grpBrief.Location = New-Object System.Drawing.Point(16, 16); $grpBrief.Size = New-Object System.Drawing.Size(600, 190)
+
+$chkBrief = New-Object System.Windows.Forms.CheckBox
+$chkBrief.Text = 'Show my Critical and High priority tasks when the app starts and every day at:'
+$chkBrief.Font = $form.Font; $chkBrief.AutoSize = $true; $chkBrief.Location = New-Object System.Drawing.Point(16, 30)
+
+$briefTime = New-Object System.Windows.Forms.DateTimePicker
+$briefTime.Format = 'Custom'; $briefTime.CustomFormat = 'h:mm tt'; $briefTime.ShowUpDown = $true
+$briefTime.Font = $form.Font; $briefTime.Width = 110; $briefTime.Location = New-Object System.Drawing.Point(36, 62)
+
+$briefNote = New-Object System.Windows.Forms.Label
+$briefNote.Font = $form.Font; $briefNote.ForeColor = [System.Drawing.Color]::FromArgb(105, 105, 105)
+$briefNote.Location = New-Object System.Drawing.Point(16, 100); $briefNote.Size = New-Object System.Drawing.Size(570, 40)
+$briefNote.Text = "The daily message appears while the app is open (it can be minimized). If the app isn't open at that time, you'll see the briefing when you next start it."
+
+$briefNowBtn = New-Object System.Windows.Forms.Button
+$briefNowBtn.Text = 'Show it now'; $briefNowBtn.Font = $form.Font; $briefNowBtn.Width = 110
+$briefNowBtn.Location = New-Object System.Drawing.Point(16, 146)
+
+$grpBrief.Controls.AddRange(@($chkBrief, $briefTime, $briefNote, $briefNowBtn))
+$settingsTab.Controls.Add($grpBrief)
+
+$grpMouse = New-Object System.Windows.Forms.GroupBox
+$grpMouse.Text = 'Double-click'; $grpMouse.Font = $boldFont
+$grpMouse.Location = New-Object System.Drawing.Point(16, 222); $grpMouse.Size = New-Object System.Drawing.Size(600, 96)
+$dblLbl = New-Object System.Windows.Forms.Label
+$dblLbl.Text = 'When I double-click a task or question:'; $dblLbl.Font = $form.Font; $dblLbl.AutoSize = $true
+$dblLbl.Location = New-Object System.Drawing.Point(16, 32)
+$dblBox = New-Object System.Windows.Forms.ComboBox
+$dblBox.DropDownStyle = 'DropDownList'; $dblBox.Font = $form.Font; $dblBox.Width = 190
+$dblBox.Location = New-Object System.Drawing.Point(290, 28)
+[void]$dblBox.Items.AddRange($DoubleClickChoices)
+$dblNote = New-Object System.Windows.Forms.Label
+$dblNote.Font = $form.Font; $dblNote.ForeColor = [System.Drawing.Color]::FromArgb(105, 105, 105)
+$dblNote.Location = New-Object System.Drawing.Point(16, 62); $dblNote.Size = New-Object System.Drawing.Size(570, 22)
+$dblNote.Text = 'Rename edits the title. Edit details jumps to the details (or answer) box on the right.'
+$grpMouse.Controls.AddRange(@($dblLbl, $dblBox, $dblNote))
+$settingsTab.Controls.Add($grpMouse)
+
+$grpSnooze = New-Object System.Windows.Forms.GroupBox
+$grpSnooze.Text = 'Snooze'; $grpSnooze.Font = $boldFont
+$grpSnooze.Location = New-Object System.Drawing.Point(16, 334); $grpSnooze.Size = New-Object System.Drawing.Size(600, 96)
+$snzLbl = New-Object System.Windows.Forms.Label
+$snzLbl.Text = 'Snoozed tasks come back at:'; $snzLbl.Font = $form.Font; $snzLbl.AutoSize = $true
+$snzLbl.Location = New-Object System.Drawing.Point(16, 32)
+$snzTime = New-Object System.Windows.Forms.DateTimePicker
+$snzTime.Format = 'Custom'; $snzTime.CustomFormat = 'h:mm tt'; $snzTime.ShowUpDown = $true
+$snzTime.Font = $form.Font; $snzTime.Width = 110; $snzTime.Location = New-Object System.Drawing.Point(290, 28)
+$snzNote = New-Object System.Windows.Forms.Label
+$snzNote.Font = $form.Font; $snzNote.ForeColor = [System.Drawing.Color]::FromArgb(105, 105, 105)
+$snzNote.Location = New-Object System.Drawing.Point(16, 62); $snzNote.Size = New-Object System.Drawing.Size(570, 22)
+$snzNote.Text = 'Used by Tomorrow morning, Next Monday, In a week and In a month.'
+$grpSnooze.Controls.AddRange(@($snzLbl, $snzTime, $snzNote))
+$settingsTab.Controls.Add($grpSnooze)
+
+# Docking order: Fill first, then the edges
+# Details pane on the right: notes for the selected task
+$split = New-Object System.Windows.Forms.SplitContainer
+$split.Dock = 'Fill'; $split.Orientation = 'Vertical'; $split.FixedPanel = 'Panel2'
+# The tab strip is hidden: the TabControl sits in a host panel that clips it to just the page area.
+# Switching pages is done from the sidebar.
+$tabsHost = New-Object System.Windows.Forms.Panel
+$tabsHost.Dock = 'Fill'; $tabsHost.BackColor = [System.Drawing.Color]::White
+$tabs.Dock = 'None'
+$tabsHost.Controls.Add($tabs)
+function Fit-Tabs {
+    $w = $tabsHost.ClientSize.Width; $h = $tabsHost.ClientSize.Height
+    if ($w -lt 10 -or $h -lt 10) { return }
+    $tabs.SetBounds(0, 0, $w + 20, $h + 60)
+    $dr = $tabs.DisplayRectangle
+    $tabs.SetBounds(-$dr.X, -$dr.Y, $w + ($tabs.Width - $dr.Width), $h + ($tabs.Height - $dr.Height))
+}
+$tabsHost.Add_Resize({ Fit-Tabs })
+$split.Panel1.Controls.Add($tabsHost)
+$split.Panel1.Padding = '0,0,0,0'
+$split.BackColor = $lineColor                                      # the divider line
+$split.Panel1.BackColor = [System.Drawing.Color]::White
+$split.Panel2.BackColor = [System.Drawing.Color]::White
+foreach ($pg in $tabs.TabPages) { $pg.UseVisualStyleBackColor = $false; $pg.BackColor = [System.Drawing.Color]::White }
+# Line the card up with the tab content (just below the tab strip), with a small gap from the list
+$split.Panel2.Padding = New-Object System.Windows.Forms.Padding(10, 10, 10, 10)
+$split.SplitterWidth = 1
+
+$cardBorder = [System.Drawing.Color]::FromArgb(205, 211, 220)
+$drawBorder = {
+    $pen = New-Object System.Drawing.Pen($cardBorder)
+    $_.Graphics.DrawRectangle($pen, 0, 0, $this.Width - 1, $this.Height - 1)
+    $pen.Dispose()
+}
+
+# White card that holds everything
+$detCard = New-Object System.Windows.Forms.Panel
+$detCard.Dock = 'Fill'; $detCard.BackColor = [System.Drawing.SystemColors]::Window
+$detCard.Padding = '14,12,14,14'
+$detCard.Add_Paint($drawBorder)
+
+$detTitle = New-Object System.Windows.Forms.Label
+$detTitle.Dock = 'Top'; $detTitle.AutoSize = $false; $detTitle.Height = 30
+$detTitle.Font = New-Object System.Drawing.Font('Segoe UI', 12, [System.Drawing.FontStyle]::Bold)
+$detTitle.ForeColor = [System.Drawing.Color]::FromArgb(25, 25, 25)
+
+$detInfo = New-Object System.Windows.Forms.Label
+$detInfo.Dock = 'Top'; $detInfo.AutoSize = $false; $detInfo.Height = 60
+$detInfo.ForeColor = [System.Drawing.Color]::FromArgb(105, 105, 105)
+
+$detDivider = New-Object System.Windows.Forms.Panel
+$detDivider.Dock = 'Top'; $detDivider.Height = 1; $detDivider.BackColor = $cardBorder
+$detGap = New-Object System.Windows.Forms.Panel
+$detGap.Dock = 'Top'; $detGap.Height = 12
+
+$detNotesLbl = New-Object System.Windows.Forms.Label
+$detNotesLbl.Dock = 'Top'; $detNotesLbl.Height = 26; $detNotesLbl.Text = 'Details'
+$detNotesLbl.Font = $boldFont
+
+$detSavedLbl = New-Object System.Windows.Forms.Label
+$detSavedLbl.Dock = 'Bottom'; $detSavedLbl.Height = 22; $detSavedLbl.TextAlign = 'BottomLeft'
+$detSavedLbl.Text = 'Saved automatically as you type.'
+$detSavedLbl.ForeColor = [System.Drawing.Color]::FromArgb(130, 130, 130)
+
+# Notes box: borderless text box inside a padded, bordered panel
+$detNotesHost = New-Object System.Windows.Forms.Panel
+$detNotesHost.Dock = 'Fill'; $detNotesHost.Padding = '8,6,2,6'
+$detNotesHost.BackColor = [System.Drawing.SystemColors]::Window
+$detNotesHost.Add_Paint($drawBorder)
+$detNotes = New-Object System.Windows.Forms.TextBox
+$detNotes.Dock = 'Fill'; $detNotes.Multiline = $true; $detNotes.AcceptsReturn = $true
+$detNotes.ScrollBars = 'Vertical'; $detNotes.WordWrap = $true; $detNotes.BorderStyle = 'None'
+$detNotes.Font = New-Object System.Drawing.Font('Segoe UI', 10)
+$detNotesHost.Controls.Add($detNotes)
+
+# Shown instead of the notes box when no single task is selected
+$detEmpty = New-Object System.Windows.Forms.Label
+$detEmpty.Dock = 'Fill'; $detEmpty.TextAlign = 'TopLeft'; $detEmpty.Padding = '0,4,0,0'
+$detEmpty.ForeColor = [System.Drawing.Color]::FromArgb(120, 120, 120)
+$detEmpty.Font = New-Object System.Drawing.Font('Segoe UI', 10)
+
+# Docking order: Fill first, then bottom, then the top pieces bottom-up
+$detCard.Controls.Add($detNotesHost)
+$detCard.Controls.Add($detEmpty)
+$detCard.Controls.Add($detSavedLbl)
+$detCard.Controls.Add($detNotesLbl)
+$detCard.Controls.Add($detGap)
+$detCard.Controls.Add($detDivider)
+$detCard.Controls.Add($detInfo)
+$detCard.Controls.Add($detTitle)
+$split.Panel2.Controls.Add($detCard)
+
+# Size the title and info to their (wrapped) text, with a little space below each
+function Set-LabelHeight($lbl, [int]$extra, [int]$min) {
+    $w = [Math]::Max(60, $detCard.ClientSize.Width - $detCard.Padding.Horizontal)
+    $size = New-Object System.Drawing.Size($w, 0)
+    $h = [System.Windows.Forms.TextRenderer]::MeasureText([string]$lbl.Text, $lbl.Font, $size, [System.Windows.Forms.TextFormatFlags]'WordBreak').Height
+    $lbl.Height = [Math]::Max($min, $h + $extra)
+}
+function Layout-Details {
+    Set-LabelHeight $detTitle 6 28
+    if ($detInfo.Visible) { Set-LabelHeight $detInfo 10 20 }
+}
+$detCard.Add_Resize({ $this.Invalidate(); Layout-Details })
+$detNotesHost.Add_Resize({ $this.Invalidate() })
+
+$script:DetailsTask    = $null
+$script:LoadingDetails = $false
+$script:NotesDirty     = $false
+
+$notesTimer = New-Object System.Windows.Forms.Timer
+$notesTimer.Interval = 800
+$notesTimer.Add_Tick({ $notesTimer.Stop(); Save-Notes })
+
+# ---------- Sidebar navigation ----------
+$script:NavCount   = @{}
+$script:NavButtons = New-Object System.Collections.ArrayList
+$sidebar = New-Object System.Windows.Forms.Panel
+$sidebar.Dock = 'Left'; $sidebar.Width = 190; $sidebar.BackColor = $navBack; $sidebar.Padding = '0,0,0,10'
+
+$sideTitle = New-Object System.Windows.Forms.Label
+$sideTitle.Dock = 'Top'; $sideTitle.Height = 64; $sideTitle.Padding = '18,0,0,0'; $sideTitle.TextAlign = 'MiddleLeft'
+$sideTitle.Text = $AppName; $sideTitle.ForeColor = [System.Drawing.Color]::White
+$sideTitle.Font = New-Object System.Drawing.Font('Segoe UI', 14, [System.Drawing.FontStyle]::Bold)
+
+$navFont = New-Object System.Drawing.Font('Segoe UI', 10.5)
+function New-NavButton([string]$text, $page, [string]$dock = 'Top') {
+    $b = New-Object System.Windows.Forms.Button
+    $b.Text = $text; $b.Name = $text; $b.Tag = $page; $b.Dock = $dock; $b.Height = 42
+    $b.FlatStyle = 'Flat'; $b.FlatAppearance.BorderSize = 0; $b.UseVisualStyleBackColor = $false
+    $b.FlatAppearance.MouseOverBackColor = $navHover; $b.FlatAppearance.MouseDownBackColor = $navSel
+    $b.BackColor = $navBack; $b.ForeColor = $navFore; $b.Font = $navFont
+    $b.TextAlign = 'MiddleLeft'; $b.Padding = '16,0,0,0'; $b.TabStop = $false
+    $b.Cursor = [System.Windows.Forms.Cursors]::Hand
+    $b.Add_Click({ $tabs.SelectedTab = $this.Tag })
+    $b.Add_Paint({
+        $g = $_.Graphics
+        if ([object]::ReferenceEquals($tabs.SelectedTab, $this.Tag)) {          # accent bar on the current page
+            $br = New-Object System.Drawing.SolidBrush($navAccent)
+            $g.FillRectangle($br, 0, 0, 4, $this.Height); $br.Dispose()
+        }
+        $n = $script:NavCount[[string]$this.Name]
+        if ($n) {
+            $r = New-Object System.Drawing.Rectangle(0, 0, ($this.Width - 18), $this.Height)
+            [System.Windows.Forms.TextRenderer]::DrawText($g, [string]$n, $this.Font, $r, $this.ForeColor,
+                [System.Windows.Forms.TextFormatFlags]'Right, VerticalCenter, SingleLine')
+        }
+    })
+    [void]$script:NavButtons.Add($b)
+    $b
+}
+
+function Update-Nav {
+    foreach ($b in $script:NavButtons) {
+        $sel = [object]::ReferenceEquals($tabs.SelectedTab, $b.Tag)
+        $b.BackColor = if ($sel) { $navSel } else { $navBack }
+        $b.ForeColor = if ($sel) { [System.Drawing.Color]::White } else { $navFore }
+        $b.Invalidate()
+    }
+}
+
+# Dock order: items docked to the top are added bottom-up
+$navSettings = New-NavButton 'Settings' $settingsTab 'Bottom'
+$navReports  = New-NavButton 'Reports'  $reportTab
+$navSnoozed  = New-NavButton 'Snoozed'  $snoozeTab
+$navProjects = New-NavButton 'Projects' $projTab
+$navTasks    = New-NavButton 'Tasks'    $mainTab
+# ---------- Week selector (top of the sidebar) ----------
+$weekTip   = New-Object System.Windows.Forms.ToolTip
+$weekPanel = New-Object System.Windows.Forms.Panel
+$weekPanel.Dock = 'Top'; $weekPanel.Height = 74; $weekPanel.BackColor = $navBack
+
+function New-WeekArrow([string]$glyph, [int]$x) {
+    $b = New-Object System.Windows.Forms.Button
+    $b.Text = $glyph; $b.Size = New-Object System.Drawing.Size(30, 30); $b.Location = New-Object System.Drawing.Point($x, 4)
+    $b.FlatStyle = 'Flat'; $b.FlatAppearance.BorderSize = 0; $b.UseVisualStyleBackColor = $false
+    $b.FlatAppearance.MouseOverBackColor = $navHover; $b.FlatAppearance.MouseDownBackColor = $navSel
+    $b.BackColor = $navBack; $b.ForeColor = $navFore; $b.TabStop = $false
+    $b.Font = New-Object System.Drawing.Font('Segoe UI', 9)
+    $b.Cursor = [System.Windows.Forms.Cursors]::Hand
+    $b
+}
+$weekPrev = New-WeekArrow ([string][char]0x25C0) 8
+$weekNext = New-WeekArrow ([string][char]0x25B6) 152
+$weekTip.SetToolTip($weekPrev, 'Previous week')
+$weekTip.SetToolTip($weekNext, 'Next week')
+
+$weekLabel = New-Object System.Windows.Forms.Label
+$weekLabel.Location = New-Object System.Drawing.Point(38, 4); $weekLabel.Size = New-Object System.Drawing.Size(114, 30)
+$weekLabel.TextAlign = 'MiddleCenter'; $weekLabel.ForeColor = [System.Drawing.Color]::White
+$weekLabel.Font = New-Object System.Drawing.Font('Segoe UI', 9.5, [System.Drawing.FontStyle]::Bold)
+
+$weekSub = New-Object System.Windows.Forms.Label
+$weekSub.Location = New-Object System.Drawing.Point(8, 38); $weekSub.Size = New-Object System.Drawing.Size(174, 22)
+$weekSub.TextAlign = 'MiddleCenter'; $weekSub.Font = New-Object System.Drawing.Font('Segoe UI', 9)
+
+$weekPanel.Controls.AddRange(@($weekPrev, $weekLabel, $weekNext, $weekSub))
+
+function Update-WeekNav {
+    if (-not $script:ViewWeek) { return }
+    $s = [datetime]$script:ViewWeek; $e = $s.AddDays(6)
+    $weekLabel.Text = $s.ToString('MMM d') + ' - ' + $(if ($s.Month -eq $e.Month) { $e.ToString('%d') } else { $e.ToString('MMM d') })
+    $thisKey = Get-ThisWeekKey
+    if ($script:ViewWeek -eq $thisKey) {
+        $weekSub.Text = 'This week'; $weekSub.ForeColor = $navFore; $weekSub.Cursor = [System.Windows.Forms.Cursors]::Default
+        $form.Text = $AppTitle
+    } else {
+        $weekSub.Text = 'Back to this week'; $weekSub.ForeColor = $navAccent; $weekSub.Cursor = [System.Windows.Forms.Cursors]::Hand
+        $form.Text = "$AppTitle - week of " + (Format-WeekRange $script:ViewWeek)
+    }
+    $weekTip.SetToolTip($weekLabel, 'Week of ' + (Format-WeekRange $script:ViewWeek) + '  (Sunday to Saturday)')
+}
+
+# Show a different week everywhere in the app
+function Set-ViewWeek([string]$key) {
+    if (-not $key -or $key -eq $script:ViewWeek) { return }
+    Save-Notes
+    Use-Week $key
+    Refresh-SectionCombo; Refresh-ProjectCombo
+    Show-Details $null
+    Update-WeekNav
+    Save-Data; Request-Refresh
+}
+
+$weekPrev.Add_Click({ Set-ViewWeek (([datetime]$script:ViewWeek).AddDays(-7).ToString('yyyy-MM-dd')) })
+$weekNext.Add_Click({ Set-ViewWeek (([datetime]$script:ViewWeek).AddDays(7).ToString('yyyy-MM-dd')) })
+$weekSub.Add_Click({ Set-ViewWeek (Get-ThisWeekKey) })
+
+$navQuestions = New-NavButton 'Questions' $questionTab
+$navLeave     = New-NavButton 'On Leave' $leaveTab
+$sidebar.Controls.AddRange(@($navSettings, $navReports, $navSnoozed, $navLeave, $navQuestions, $navProjects, $navTasks, $weekPanel, $sideTitle))
+$tabs.Add_SelectedIndexChanged({ Update-Nav })
+
+$statusBar.BackColor = [System.Drawing.Color]::FromArgb(248, 250, 252)
+
+$form.Controls.Add($split)
+$form.Controls.Add($top)
+$form.Controls.Add($bottom)
+$form.Controls.Add($statusBar)
+$form.Controls.Add($sidebar)                                      # added last so it runs the full height
+$form.AcceptButton = $addBtn
+
+# =====================================================================
+#  Columns and rows
+# =====================================================================
+function Get-ColumnSpec($mode) {
+    $move = @{ Name = 'Move'; Width = 70; Align = 'Center' }
+    if ($mode -eq 'Due date') {
+        @(@{ Name = 'Task'; Width = 0 }, @{ Name = 'Section'; Width = 130 }, @{ Name = 'Priority'; Width = 75 }, @{ Name = 'Due'; Width = 95 }, $move)
+    } else {
+        @(@{ Name = 'Task'; Width = 0 }, @{ Name = 'Priority'; Width = 75 }, @{ Name = 'Due'; Width = 95 }, @{ Name = 'Status'; Width = 95 }, $move)
+    }
+}
+
+function Add-Columns($lv, $cols) {
+    foreach ($c in $cols) {
+        $align = if ($c.Align) { $c.Align } else { 'Left' }
+        [void]$lv.Columns.Add($c.Name, 100, [System.Windows.Forms.HorizontalAlignment]$align)
+    }
+}
+
+function Set-ColumnWidths($lv, $cols, [int]$w) {
+    if ($lv.Columns.Count -ne $cols.Count) { return }
+    $fixed = 0; for ($i = 1; $i -lt $cols.Count; $i++) { $fixed += $cols[$i].Width }
+    $lv.Columns[0].Width = [Math]::Max(150, $w - $fixed - 4)
+    for ($i = 1; $i -lt $cols.Count; $i++) { $lv.Columns[$i].Width = $cols[$i].Width }
+}
+
+function New-TaskRow($t, [string]$mode) {
+    $status  = Get-TaskStatus $t
+    $dueText = if ($t.Due) { ([datetime]$t.Due).ToString('ddd M/d') } else { '' }
+    switch ($mode) {
+        'Snoozed'  { $cells = @($t.Section, ([datetime]$t.SnoozeUntil).ToString('ddd M/d  h:mm tt'), $dueText) }
+        'Due date' { $cells = @($t.Section, $t.Priority, $dueText) }
+        'Project'  { $cells = @($t.Section, $t.Priority, $dueText, $(if (Test-Snoozed $t) { 'Snoozed' } else { $status })) }
+        default    { $cells = @($t.Priority, $dueText, $(if (Test-Snoozed $t) { 'Snoozed' } else { $status })) }
+    }
+    $hasMove = $mode -ne 'Snoozed' -and $mode -ne 'Project'
+    if ($hasMove) { $cells += $MoveGlyphs }
+
+    $item = New-Object System.Windows.Forms.ListViewItem((Get-RowTitle $t))
+    foreach ($c in $cells) { [void]$item.SubItems.Add([string]$c) }
+    $item.Tag = $t
+    $item.ToolTipText = Get-NotePreview $t
+    $item.UseItemStyleForSubItems = $false
+
+    $color = [System.Drawing.SystemColors]::WindowText; $font = $form.Font
+    if ($status -eq 'Done') {
+        $color = [System.Drawing.Color]::Gray; $font = $strikeFont
+    } else {
+        if ($status -eq 'Overdue')   { $color = [System.Drawing.Color]::Firebrick }
+        if ($status -eq 'Due today') { $color = [System.Drawing.Color]::DarkOrange }
+        if ($t.Priority -eq 'High' -or $t.Priority -eq 'Critical') { $font = $boldFont }
+        if (Test-Snoozed $t) { $color = [System.Drawing.Color]::SlateGray }     # snoozed (shown when "Show snoozed" is ticked)
+        if ($t.Repeat) { $color = $repeatColor }                                   # repeating tasks: blue text
+        if ($t.Priority -eq 'Critical') { $color = [System.Drawing.Color]::Black } # black text on the red highlight
+    }
+    $back = Get-PriorityBack $t
+    if ($back.IsEmpty) { $back = [System.Drawing.SystemColors]::Window }
+    $item.ForeColor = $color; $item.Font = $font; $item.BackColor = $back
+    $last = $item.SubItems.Count - 1
+    for ($i = 0; $i -le $last; $i++) {
+        $item.SubItems[$i].BackColor = $back
+        if ($hasMove -and $i -eq $last) {
+            $item.SubItems[$i].ForeColor = [System.Drawing.Color]::SteelBlue
+            $item.SubItems[$i].Font = $form.Font
+        } else {
+            $item.SubItems[$i].ForeColor = $color
+            $item.SubItems[$i].Font = $font
+        }
+    }
+    $item
+}
+
+# ---------------------------------------------------------------------
+#  Custom row drawing: task title, then a grey preview of its details in
+#  the same column, cut off with "..." a little before the next column.
+# ---------------------------------------------------------------------
+$criticalBack  = [System.Drawing.Color]::FromArgb(253, 228, 228)          # light red behind Critical tasks
+$highBack      = [System.Drawing.Color]::FromArgb(255, 242, 212)          # light amber behind High tasks
+
+# Background colour for a task's row by priority (none for Normal/Low or completed tasks)
+function Get-PriorityBack($t) {
+    if ($t.Done) { return [System.Drawing.Color]::Empty }
+    switch ([string]$t.Priority) {
+        'Critical' { return $criticalBack }
+        'High'     { return $highBack }
+    }
+    [System.Drawing.Color]::Empty
+}
+$DetailsGap    = 24                                                   # space kept clear before the Priority column
+$detailsColor  = [System.Drawing.Color]::FromArgb(120, 120, 120)
+$repeatColor   = [System.Drawing.Color]::FromArgb(37, 99, 235)            # blue "(Weekly)" tag on repeating tasks
+$selUnfocused  = [System.Drawing.Color]::FromArgb(204, 228, 247)
+$script:Hover  = @{}
+
+function Draw-TaskSubItem($lv, $e) {
+    $item = $e.Item; $sub = $e.SubItem; $g = $e.Graphics
+
+    # Full-details lines in the report: grey text across the whole row, under their task
+    if ($item.Name -eq 'detail') {
+        if ($e.ColumnIndex -ne 0) { return }
+        $rowRect = New-Object System.Drawing.Rectangle($e.Bounds.X, $e.Bounds.Y, [Math]::Max(0, $lv.ClientSize.Width - $e.Bounds.X), $e.Bounds.Height)
+        $brush = New-Object System.Drawing.SolidBrush($lv.BackColor)
+        $g.FillRectangle($brush, $rowRect); $brush.Dispose()
+        $textRect = New-Object System.Drawing.Rectangle(($rowRect.X + 30), $rowRect.Y, [Math]::Max(0, $rowRect.Width - 38), $rowRect.Height)
+        [System.Windows.Forms.TextRenderer]::DrawText($g, $item.Text, $form.Font, $textRect, $detailsColor,
+            [System.Windows.Forms.TextFormatFlags]'VerticalCenter, SingleLine, EndEllipsis, NoPrefix')
+        return
+    }
+    $selected = $item.Selected
+    $focused  = $lv.Focused
+    $col      = $lv.Columns[$e.ColumnIndex]
+    $x = $e.Bounds.X
+    $w = if ($e.ColumnIndex -eq 0) { $col.Width } else { $e.Bounds.Width }   # column 0 bounds can span the whole row
+    $cell = New-Object System.Drawing.Rectangle($x, $e.Bounds.Y, $w, $e.Bounds.Height)
+
+    $useItem = $item.UseItemStyleForSubItems
+    $rowBack = if ($useItem) { $item.BackColor } else { $sub.BackColor }
+    if ($rowBack.IsEmpty) { $rowBack = $lv.BackColor }
+    $back = if ($selected) { if ($focused) { [System.Drawing.SystemColors]::Highlight } else { $selUnfocused } } else { $rowBack }
+    $brush = New-Object System.Drawing.SolidBrush($back)
+    $g.FillRectangle($brush, $cell)
+    $brush.Dispose()
+
+    $fore = if ($selected -and $focused) { [System.Drawing.SystemColors]::HighlightText } elseif ($useItem) { $item.ForeColor } else { $sub.ForeColor }
+    $font = if ($useItem) { $item.Font } else { $sub.Font }
+    $flags = [System.Windows.Forms.TextFormatFlags]'VerticalCenter, SingleLine, EndEllipsis, NoPrefix'
+
+    if ($e.ColumnIndex -ne 0) {
+        if ($col.TextAlign -eq [System.Windows.Forms.HorizontalAlignment]::Center) { $flags = $flags -bor [System.Windows.Forms.TextFormatFlags]::HorizontalCenter }
+        $r = New-Object System.Drawing.Rectangle(($x + 4), $cell.Y, [Math]::Max(0, $w - 6), $cell.Height)
+        [System.Windows.Forms.TextRenderer]::DrawText($g, $sub.Text, $font, $r, $fore, $flags)
+        return
+    }
+
+    # Column 0: title, then details preview
+    $avail = $w - 6 - $DetailsGap
+    if ($avail -lt 20) { $avail = [Math]::Max(0, $w - 6) }
+    $titleRect = New-Object System.Drawing.Rectangle(($x + 6), $cell.Y, $avail, $cell.Height)
+    $title = $item.Text
+    [System.Windows.Forms.TextRenderer]::DrawText($g, $title, $font, $titleRect, $fore, $flags)
+
+    $t = $item.Tag
+    if (-not $t -or $t.PSObject.Properties.Name -notcontains 'Notes') { return }
+    $measureFlags = [System.Windows.Forms.TextFormatFlags]'SingleLine, NoPrefix, NoPadding'
+    $tw = [System.Windows.Forms.TextRenderer]::MeasureText($g, $title, $font, (New-Object System.Drawing.Size(10000, 100)), $measureFlags).Width
+    $dx = $titleRect.X + $tw + 18
+
+    # Repeating tasks: small blue tag such as "(Weekly)" right after the title
+    if ($t.PSObject.Properties.Name -contains 'Repeat' -and $t.Repeat -and (-not $t.Done -or [object]::ReferenceEquals($lv, $reportList))) {
+        $tag = "($($t.Repeat))"
+        $tagW = [System.Windows.Forms.TextRenderer]::MeasureText($g, $tag, $form.Font, (New-Object System.Drawing.Size(10000, 100)), $measureFlags).Width
+        $tx = $titleRect.X + $tw + 10
+        if ($tx + $tagW -le $titleRect.Right) {
+            $tagColor = if ($selected -and $focused) { [System.Drawing.SystemColors]::HighlightText } else { $repeatColor }
+            $tagRect = New-Object System.Drawing.Rectangle($tx, $cell.Y, ($tagW + 4), $cell.Height)
+            [System.Windows.Forms.TextRenderer]::DrawText($g, $tag, $form.Font, $tagRect, $tagColor, $flags)
+            $dx = $tx + $tagW + 14
+        }
+    }
+
+    if ([object]::ReferenceEquals($lv, $reportList) -and (Get-ReportDetailsMode) -ne 'Partial' -and $t.Kind -ne 'Leave') { return }   # report: none, or full lines below (leave notes always show)
+    $details = Get-InlineDetails $t
+    if (-not $details) { return }
+    $dw = $titleRect.Right - $dx
+    if ($dw -lt 40) { return }                                         # not enough room: leave the title on its own
+    $detailsRect = New-Object System.Drawing.Rectangle($dx, $cell.Y, $dw, $cell.Height)
+    $dColor = if ($selected -and $focused) { [System.Drawing.SystemColors]::HighlightText } else { $detailsColor }
+    [System.Windows.Forms.TextRenderer]::DrawText($g, $details, $form.Font, $detailsRect, $dColor, $flags)
+}
+
+function Enable-DetailsDraw($lv) {
+    $lv.OwnerDraw = $true
+    try {   # smoother redraws
+        $prop = $lv.GetType().GetProperty('DoubleBuffered', [System.Reflection.BindingFlags]'NonPublic, Instance')
+        $prop.SetValue($lv, $true, $null)
+    } catch { }
+    $lv.Add_DrawColumnHeader({ $_.DrawDefault = $true })
+    $lv.Add_DrawItem({ })                                              # rows are drawn per cell below
+    $lv.Add_DrawSubItem({ Draw-TaskSubItem $this $_ })
+    $lv.Add_GotFocus({ $this.Invalidate() })
+    $lv.Add_LostFocus({ $this.Invalidate() })
+    # Work around a Windows quirk where hovering can repaint a row without the custom drawing
+    $lv.Add_MouseMove({
+        $it = $this.GetItemAt($_.X, $_.Y)
+        $key = $this.GetHashCode()
+        if ($it -and -not [object]::ReferenceEquals($script:Hover[$key], $it)) {
+            if ($script:Hover[$key] -and $script:Hover[$key].ListView) { $this.Invalidate($script:Hover[$key].Bounds) }
+            $this.Invalidate($it.Bounds)
+            $script:Hover[$key] = $it
+        }
+    })
+    $lv.Add_ColumnWidthChanged({ $this.Invalidate() })
+}
+
+function Format-Header([string]$name, [int]$count, [bool]$collapsed) {
+    $arrow = if ($collapsed) { [char]0x25B6 } else { [char]0x25BC }
+    "$arrow   $name   ($count)"
+}
+
+# =====================================================================
+#  Selection and actions
+# =====================================================================
+function Get-SelectedTasks {
+    $lists = if ($tabs.SelectedTab -eq $snoozeTab) { @($snoozeList) }
+             elseif ($tabs.SelectedTab -eq $projTab) { @($projTaskList) }
+             elseif ($tabs.SelectedTab -eq $reportTab) { @($reportList) }
+             elseif ($tabs.SelectedTab -eq $questionTab -or $tabs.SelectedTab -eq $settingsTab -or $tabs.SelectedTab -eq $leaveTab) { @() }   # not tasks
+             else { @($script:MainLists) }
+    foreach ($l in $lists) { foreach ($i in $l.SelectedItems) { if ($i.Tag -and -not $i.Tag.Kind) { $i.Tag } } }   # tasks only
+}
+
+function Get-SelectionOrHint {
+    $sel = @(Get-SelectedTasks)
+    if ($sel.Count -eq 0) { $statusLabel.Text = 'Select a task first.' }
+    , $sel
+}
+
+# ---------------------------------------------------------------------
+#  Repeating tasks: finishing one creates the next, with the next due date
+# ---------------------------------------------------------------------
+function Get-NextDue([string]$repeat, [datetime]$from) {
+    switch ($repeat) {
+        'Daily'         { return $from.AddDays(1) }
+        'Weekdays'      {
+            $d = $from.AddDays(1)
+            while ($d.DayOfWeek -eq [DayOfWeek]::Saturday -or $d.DayOfWeek -eq [DayOfWeek]::Sunday) { $d = $d.AddDays(1) }
+            return $d
+        }
+        'Weekly'        { return $from.AddDays(7) }
+        'Every 2 weeks' { return $from.AddDays(14) }
+        'Monthly'       { return $from.AddMonths(1) }
+        'Yearly'        { return $from.AddYears(1) }
+    }
+    $null
+}
+
+# The week list that holds this exact task record (usually the week on screen)
+function Get-TaskWeekList($t) {
+    foreach ($w in @($script:Weeks.Values)) {
+        foreach ($x in $w.Tasks) { if ([object]::ReferenceEquals($x, $t)) { return ,$w.Tasks } }
+    }
+    ,$script:Tasks
+}
+
+function New-NextOccurrence($t) {
+    if (-not $t.Repeat) { return $null }
+    $today = (Get-Date).Date
+    $base  = if ($t.Due) { [datetime]$t.Due } else { $today }
+    $next  = Get-NextDue $t.Repeat $base
+    if (-not $next) { return $null }
+    $guard = 0
+    while ($next -lt $today -and $guard -lt 1000) { $next = Get-NextDue $t.Repeat $next; $guard++ }   # skip missed dates
+    $copy = Copy-Record $t
+    $copy.Id = [guid]::NewGuid().ToString()
+    $copy.Done = $false; $copy.DoneDate = $null; $copy.SnoozeUntil = $null; $copy.NextId = $null
+    $copy.Due = $next.ToString('yyyy-MM-dd')
+    $copy.Created = $today.ToString('yyyy-MM-dd')
+    $list = Get-TaskWeekList $t
+    foreach ($k in @($script:Weeks.Keys | Sort-Object -Descending)) {       # newest week that has this task
+        if (@($script:Weeks[$k].Tasks | Where-Object { $_.Id -eq $t.Id }).Count) { $list = $script:Weeks[$k].Tasks; break }
+    }
+    [void]$list.Add($copy)
+    $t.NextId = $copy.Id
+    $copy
+}
+
+# The week (key) whose list holds this exact record
+function Get-WeekKeyOf($obj, [string]$listName = 'Tasks') {
+    foreach ($k in @($script:Weeks.Keys)) {
+        foreach ($x in $script:Weeks[$k].$listName) { if ([object]::ReferenceEquals($x, $obj)) { return $k } }
+    }
+    $script:ViewWeek
+}
+
+# Copies of the same task/question carried into LATER weeks follow its finished/answered state,
+# so finishing it while looking at an earlier week doesn't leave an open copy behind.
+function Sync-LaterCopies($obj, [string]$listName, [string[]]$fields) {
+    $k0 = Get-WeekKeyOf $obj $listName
+    foreach ($k in @($script:Weeks.Keys)) {
+        if ($k -le $k0) { continue }
+        foreach ($x in $script:Weeks[$k].$listName) {
+            if ($x.Id -eq $obj.Id -and -not [object]::ReferenceEquals($x, $obj)) { foreach ($f in $fields) { $x.$f = $obj.$f } }
+        }
+    }
+}
+
+# A finished task belongs to the weeks up to the one it was finished in: hide it in later weeks
+function Test-FinishedBeforeView($t, [string]$doneProp = 'Done', [string]$dateProp = 'DoneDate') {
+    if (-not $t.$doneProp -or -not $t.$dateProp -or -not $script:ViewWeek) { return $false }
+    (Get-WeekKey ([datetime]$t.$dateProp)) -lt $script:ViewWeek
+}
+
+function Toggle-Done {
+    $sel = Get-SelectionOrHint; if (-not $sel.Count) { return }
+    $made = @()
+    foreach ($t in $sel) {
+        $t.Done = -not [bool]$t.Done
+        $t.DoneDate = if ($t.Done) { (Get-Date).ToString('yyyy-MM-dd') } else { $null }
+        if ($t.Done) {
+            $t.SnoozeUntil = $null
+            if ($t.Repeat -and -not $t.NextId) { $n = New-NextOccurrence $t; if ($n) { $made += $n } }
+        } elseif ($t.NextId) {
+            # Un-ticked: take back the next one we made, if it hasn't been touched
+            $list = Get-TaskWeekList $t
+            for ($i = $list.Count - 1; $i -ge 0; $i--) {
+                $x = $list[$i]
+                if ($x.Id -eq $t.NextId -and -not $x.Done -and -not $x.SnoozeUntil) { $list.RemoveAt($i) }
+            }
+            $t.NextId = $null
+        }
+        Sync-LaterCopies $t 'Tasks' @('Done', 'DoneDate', 'SnoozeUntil', 'NextId')
+    }
+    Save-Data; Request-Refresh
+    if ($made.Count -eq 1) {
+        $statusLabel.Text = "Next '$($made[0].Title)' added, due $(([datetime]$made[0].Due).ToString('ddd M/d'))."
+    } elseif ($made.Count -gt 1) {
+        $statusLabel.Text = "Added the next $($made.Count) repeating tasks."
+    }
+}
+
+function Set-SelectedRepeat([string]$choice) {
+    $sel = Get-SelectionOrHint; if (-not $sel.Count) { return }
+    $value = if (-not $choice -or $choice -eq 'Does not repeat') { $null } else { $choice }
+    foreach ($t in $sel) {
+        $t.Repeat = $value
+        if ($value -and -not $t.Due) { $t.Due = (Get-Date).ToString('yyyy-MM-dd') }   # needs a date to repeat from
+    }
+    Save-Data; Request-Refresh
+}
+
+function Get-SnoozeTime([string]$opt) {
+    $now = Get-Date
+    switch ($opt) {
+        '1h'       { return $now.AddHours(1) }
+        '3h'       { return $now.AddHours(3) }
+        'tomorrow' { return $now.Date.AddDays(1).Add((Get-SnoozeMorning)) }
+        'monday'   {
+            $d = $now.Date.AddDays(1)
+            while ($d.DayOfWeek -ne [DayOfWeek]::Monday) { $d = $d.AddDays(1) }
+            return $d.Add((Get-SnoozeMorning))
+        }
+        'week'     { return $now.Date.AddDays(7).Add((Get-SnoozeMorning)) }
+        'month'    { return $now.Date.AddMonths(1).Add((Get-SnoozeMorning)) }
+        'pick'     {
+            $r = Show-DateDialog -Title 'Snooze until' -Initial $now.AddHours(1) -WithTime
+            if ($r.Ok -and $r.Value) { return $r.Value }
+        }
+    }
+    $null
+}
+
+function Snooze-Selected([string]$opt) {
+    $sel = Get-SelectionOrHint; if (-not $sel.Count) { return }
+    $until = Get-SnoozeTime $opt
+    if (-not $until) { return }
+    if ($until -le (Get-Date)) { $statusLabel.Text = 'Pick a time in the future.'; return }
+    foreach ($t in $sel) { $t.SnoozeUntil = $until.ToString('yyyy-MM-ddTHH:mm:ss'); $t.Done = $false; $t.DoneDate = $null }
+    Save-Data; Request-Refresh
+    $statusLabel.Text = "Snoozed $($sel.Count) task(s) until $($until.ToString('ddd M/d h:mm tt'))."
+}
+
+function Unsnooze-Selected {
+    $sel = Get-SelectionOrHint; if (-not $sel.Count) { return }
+    foreach ($t in $sel) { $t.SnoozeUntil = $null }
+    Save-Data; Request-Refresh
+}
+
+function Remove-Selected {
+    $sel = Get-SelectionOrHint; if (-not $sel.Count) { return }
+    $answer = [System.Windows.Forms.MessageBox]::Show("Delete $($sel.Count) task(s)?", 'Confirm', 'YesNo', 'Question')
+    if ($answer -ne 'Yes') { return }
+    # Remove exactly these task records, from whichever week holds them
+    foreach ($w in @($script:Weeks.Values)) {
+        for ($i = $w.Tasks.Count - 1; $i -ge 0; $i--) {
+            foreach ($t in $sel) { if ([object]::ReferenceEquals($w.Tasks[$i], $t)) { $w.Tasks.RemoveAt($i); break } }
+        }
+    }
+    Save-Data; Request-Refresh
+}
+
+function Edit-Selected {
+    $sel = Get-SelectionOrHint; if (-not $sel.Count) { return }
+    $t = $sel[0]
+    $new = [Microsoft.VisualBasic.Interaction]::InputBox('Edit task:', 'Edit', [string]$t.Title)
+    if ($new -and $new.Trim()) { $t.Title = $new.Trim(); Save-Data; Request-Refresh }
+}
+
+function Move-TaskSection($tasks, [int]$dir) {
+    $tasks = @($tasks | Where-Object { $_ })
+    if (-not $tasks.Count) { $statusLabel.Text = 'Select a task first.'; return }
+    $moved = @()
+    foreach ($t in $tasks) {
+        $j = $script:Sections.IndexOf([string]$t.Section) + $dir
+        if ($j -lt 0 -or $j -ge $script:Sections.Count) { continue }
+        $t.Section = [string]$script:Sections[$j]
+        Expand-SectionPath $t.Section                        # make sure you can see where it went
+        $moved += $t
+    }
+    if (-not $moved.Count) {
+        $statusLabel.Text = if ($dir -lt 0) { 'Already in the first section.' } else { 'Already in the last section.' }
+        return
+    }
+    $script:Reselect = @($moved | ForEach-Object { $_.Id })
+    Save-Data; Request-Refresh
+    $statusLabel.Text = "Moved $($moved.Count) task(s) to '$($moved[-1].Section)'."
+}
+
+# Returns -1 / 1 if a point is on the up / down arrow of a row, otherwise 0
+function Get-MoveClick($lv, $pt) {
+    $last = $lv.Columns.Count - 1
+    if ($last -lt 1 -or $lv.Columns[$last].Text -ne 'Move') { return 0 }
+    $hit = $lv.HitTest($pt)
+    if (-not $hit.Item -or -not $hit.SubItem) { return 0 }
+    if ($hit.Item.SubItems.IndexOf($hit.SubItem) -ne $last) { return 0 }
+    $b = $hit.SubItem.Bounds
+    if ($pt.X -lt ($b.X + $b.Width / 2)) { -1 } else { 1 }
+}
+
+function Set-SelectedProperty([string]$name, $value) {
+    $sel = Get-SelectionOrHint; if (-not $sel.Count) { return }
+    foreach ($t in $sel) { $t.$name = $value }
+    Save-Data; Request-Refresh
+}
+
+function Set-SelectedDue {
+    $sel = Get-SelectionOrHint; if (-not $sel.Count) { return }
+    $initial = if ($sel[0].Due) { [datetime]$sel[0].Due } else { (Get-Date).Date }
+    $r = Show-DateDialog -Title 'Due date (untick for none)' -Initial $initial -AllowNone -StartChecked
+    if (-not $r.Ok) { return }
+    $val = if ($r.Value) { $r.Value.ToString('yyyy-MM-dd') } else { $null }
+    foreach ($t in $sel) { $t.Due = $val }
+    Save-Data; Request-Refresh
+}
+
+function Show-DateDialog {
+    param([string]$Title, [datetime]$Initial, [switch]$WithTime, [switch]$AllowNone, [switch]$StartChecked)
+    $dlg = New-Object System.Windows.Forms.Form
+    $dlg.Text = $Title; $dlg.FormBorderStyle = 'FixedDialog'; $dlg.StartPosition = 'CenterParent'
+    $dlg.MinimizeBox = $false; $dlg.MaximizeBox = $false; $dlg.ShowInTaskbar = $false
+    $dlg.Font = $form.Font; $dlg.ClientSize = New-Object System.Drawing.Size(290, 95)
+
+    $dp = New-Object System.Windows.Forms.DateTimePicker
+    $dp.Format = 'Custom'
+    $dp.CustomFormat = if ($WithTime) { 'ddd M/d/yyyy   h:mm tt' } else { 'ddd M/d/yyyy' }
+    $dp.Value = $Initial; $dp.Location = New-Object System.Drawing.Point(12, 12); $dp.Width = 266
+    if ($AllowNone) { $dp.ShowCheckBox = $true; $dp.Checked = [bool]$StartChecked }
+
+    $ok = New-Object System.Windows.Forms.Button
+    $ok.Text = 'OK'; $ok.DialogResult = 'OK'; $ok.Location = New-Object System.Drawing.Point(122, 55); $ok.Width = 75
+    $cancel = New-Object System.Windows.Forms.Button
+    $cancel.Text = 'Cancel'; $cancel.DialogResult = 'Cancel'; $cancel.Location = New-Object System.Drawing.Point(203, 55); $cancel.Width = 75
+    $dlg.Controls.AddRange(@($dp, $ok, $cancel))
+    $dlg.AcceptButton = $ok; $dlg.CancelButton = $cancel
+
+    $result = @{ Ok = $false; Value = $null }
+    if ($dlg.ShowDialog($form) -eq 'OK') {
+        $result.Ok = $true
+        if (-not $AllowNone -or $dp.Checked) { $result.Value = $dp.Value }
+    }
+    $dlg.Dispose()
+    $result
+}
+
+function Wake-Snoozed {
+    $now = Get-Date; $woken = @()
+    foreach ($t in @(Get-CurrentWeekTasks)) {
+        if ($t.SnoozeUntil -and -not $t.Done -and [datetime]$t.SnoozeUntil -le $now) { $t.SnoozeUntil = $null; $woken += $t }
+    }
+    if ($woken.Count) {
+        Save-Data; Request-Refresh
+        Show-Notice 'Back from snooze' ((@($woken | ForEach-Object { $_.Title }) | Select-Object -First 5) -join "`n")
+    }
+}
+
+# =====================================================================
+#  Sections
+# =====================================================================
+$Sep = ' ' + [char]0x203A + ' '     # joins a section and its subsection, e.g. "Work > Reports" (shown with a small arrow)
+
+function Get-SectionParent([string]$s) { $i = $s.LastIndexOf($Sep); if ($i -lt 0) { $null } else { $s.Substring(0, $i) } }
+function Get-SectionLeaf([string]$s)   { $i = $s.LastIndexOf($Sep); if ($i -lt 0) { $s } else { $s.Substring($i + $Sep.Length) } }
+function Get-SectionDepth([string]$s)  { [regex]::Matches($s, [regex]::Escape($Sep)).Count }
+function Get-SectionBlock([string]$s)  { @($script:Sections | Where-Object { $_ -eq $s -or $_.StartsWith("$s$Sep") }) }   # a section plus all its subsections
+function Test-HasSubsections([string]$s) { @($script:Sections | Where-Object { $_.StartsWith("$s$Sep") }).Count -gt 0 }
+
+function Test-AncestorCollapsed([string]$s) {
+    $p = Get-SectionParent $s
+    while ($p) { if ($script:Collapsed["S:$p"]) { return $true }; $p = Get-SectionParent $p }
+    $false
+}
+
+function Expand-SectionPath([string]$s) {
+    $p = $s
+    while ($p) { $script:Collapsed["S:$p"] = $false; $p = Get-SectionParent $p }
+}
+
+function Set-SectionOrder($list) {
+    $script:Sections.Clear()
+    foreach ($s in $list) { [void]$script:Sections.Add([string]$s) }
+}
+
+function Show-SectionMessage([string]$text) {
+    [void][System.Windows.Forms.MessageBox]::Show($text, 'Sections', 'OK', 'Information')
+}
+
+function Read-SectionName([string]$prompt, [string]$title, [string]$default) {
+    $name = [Microsoft.VisualBasic.Interaction]::InputBox($prompt, $title, $default)
+    if (-not $name -or -not $name.Trim()) { return $null }
+    $name = $name.Trim()
+    if ($name.Contains([string][char]0x203A)) { Show-SectionMessage "Section names can't contain the $([char]0x203A) character."; return $null }
+    $name
+}
+
+function Refresh-SectionCombo {
+    $current = $sectionBox.SelectedItem
+    $sectionBox.Items.Clear()
+    foreach ($s in $script:Sections) { [void]$sectionBox.Items.Add($s) }
+    $sectionBox.DropDownWidth = 300
+    if ($current -and $sectionBox.Items.Contains($current)) { $sectionBox.SelectedItem = $current }
+    elseif ($sectionBox.Items.Count) { $sectionBox.SelectedIndex = 0 }
+}
+
+# Adds a top-level section, or a subsection when -Parent is given. Returns the new section's full name.
+function Add-Section([string]$Parent) {
+    $title = if ($Parent) { "Add subsection to '$(Get-SectionLeaf $Parent)'" } else { 'Add section' }
+    $name = Read-SectionName 'Name:' $title ''
+    if (-not $name) { return $null }
+    $full = if ($Parent) { "$Parent$Sep$name" } else { $name }
+    if ($script:Sections -contains $full) {
+        $where = if ($Parent) { "inside '$(Get-SectionLeaf $Parent)'" } else { 'at the top level' }
+        Show-SectionMessage "There's already a section called '$name' $where.`n`nTry a different name, or add your tasks to the existing '$name' section."
+        return $null
+    }
+    if ($Parent) {
+        $block = @(Get-SectionBlock $Parent)
+        $script:Sections.Insert($script:Sections.IndexOf($block[-1]) + 1, $full)
+        Expand-SectionPath $Parent
+    } else {
+        [void]$script:Sections.Add($full)
+    }
+    Save-Data; Refresh-SectionCombo; Request-Refresh
+    return $full
+}
+
+# Renames a section (its subsections and tasks follow). Returns the section's full name afterwards.
+function Rename-Section([string]$old) {
+    $leaf = Get-SectionLeaf $old; $parent = Get-SectionParent $old
+    $name = Read-SectionName "Rename '$leaf' to:" 'Rename section' $leaf
+    if (-not $name -or $name -eq $leaf) { return $old }
+    $new = if ($parent) { "$parent$Sep$name" } else { $name }
+    if ($script:Sections -contains $new) {
+        $where = if ($parent) { "inside '$(Get-SectionLeaf $parent)'" } else { 'at the top level' }
+        Show-SectionMessage "There's already a section called '$name' $where, so '$leaf' can't be renamed to that.`n`nTry a different name."
+        return $old
+    }
+
+    $map = {
+        param([string]$s)
+        if ($s -eq $old) { $new }
+        elseif ($s.StartsWith("$old$Sep")) { $new + $s.Substring($old.Length) }
+        else { $s }
+    }
+    Set-SectionOrder @($script:Sections | ForEach-Object { & $map $_ })
+    foreach ($t in $script:Tasks) { $t.Section = & $map ([string]$t.Section) }
+    $newCollapsed = @{}
+    foreach ($k in @($script:Collapsed.Keys)) {
+        $nk = if ($k.StartsWith('S:')) { 'S:' + (& $map $k.Substring(2)) } else { $k }
+        $newCollapsed[$nk] = $script:Collapsed[$k]
+    }
+    $script:Collapsed = $newCollapsed
+    Save-Data; Refresh-SectionCombo; Request-Refresh
+    return $new
+}
+
+function Remove-Section([string]$name) {
+    $block     = @(Get-SectionBlock $name)
+    $remaining = @($script:Sections | Where-Object { $block -notcontains $_ })
+    if (-not $remaining.Count) { Show-SectionMessage 'You need at least one section.'; return }
+    $parent = Get-SectionParent $name
+    $target = if ($parent) { $parent } else { $remaining[0] }
+    $count  = @($script:Tasks | Where-Object { $block -contains $_.Section }).Count
+    $subs   = $block.Count - 1
+
+    $msg = "Delete section '$(Get-SectionLeaf $name)'"
+    if ($subs) { $msg += " and its $subs subsection(s)" }
+    $msg += '?'
+    if ($count) { $msg += "`n`nIts $count task(s) will move to '$target'." }
+    if ([System.Windows.Forms.MessageBox]::Show($msg, 'Delete section', 'YesNo', 'Question') -ne 'Yes') { return }
+
+    foreach ($t in $script:Tasks) { if ($block -contains $t.Section) { $t.Section = $target } }
+    Set-SectionOrder $remaining
+    foreach ($s in $block) { $script:Collapsed.Remove("S:$s") }
+    Save-Data; Refresh-SectionCombo; Request-Refresh
+}
+
+# Moves a section (with its subsections) up or down among the sections at the same level
+function Move-Section([string]$name, [int]$delta) {
+    $parent   = Get-SectionParent $name
+    $siblings = @($script:Sections | Where-Object { (Get-SectionParent $_) -eq $parent })
+    $i = [array]::IndexOf($siblings, $name); $j = $i + $delta
+    if ($i -lt 0 -or $j -lt 0 -or $j -ge $siblings.Count) { return }
+
+    $other  = $siblings[$j]
+    $blockA = @(Get-SectionBlock $name)
+    $blockB = @(Get-SectionBlock $other)
+    $rest   = @($script:Sections | Where-Object { $blockA -notcontains $_ })
+    $k = [array]::IndexOf($rest, $other)
+    if ($delta -gt 0) { $k += $blockB.Count }
+
+    $new = @()
+    if ($k -gt 0) { $new += $rest[0..($k - 1)] }
+    $new += $blockA
+    if ($k -lt $rest.Count) { $new += $rest[$k..($rest.Count - 1)] }
+    Set-SectionOrder $new
+    Save-Data; Refresh-SectionCombo; Request-Refresh
+}
+
+# Sections that $name could be moved into: every section outside its own block
+function Get-ParentChoices([string]$name) {
+    $block = @(Get-SectionBlock $name)
+    @($script:Sections | Where-Object { $block -notcontains $_ })
+}
+
+# Text for a section in a list or menu: indented by depth, leaf name only
+function Format-SectionChoice([string]$s) { ('    ' * (Get-SectionDepth $s)) + (Get-SectionLeaf $s) }
+
+# Moves a section (with its subsections and tasks) inside another section, or to the top level when
+# $newParent is empty. It goes at the end of its new parent. Returns the section's new full name.
+function Move-SectionInto([string]$name, [string]$newParent) {
+    $block = @(Get-SectionBlock $name)
+    if ($newParent -and $block -contains $newParent) { Show-SectionMessage "A section can't go inside itself."; return $name }
+    $leaf = Get-SectionLeaf $name
+    $new  = if ($newParent) { "$newParent$Sep$leaf" } else { $leaf }
+    if ($new -eq $name) { return $name }
+    if ($script:Sections -contains $new) {
+        $where = if ($newParent) { "'$(Get-SectionLeaf $newParent)'" } else { 'the top level' }
+        Show-SectionMessage "There's already a section called '$leaf' in $where. Rename one of them first."
+        return $name
+    }
+
+    $map = {
+        param([string]$s)
+        if ($s -eq $name) { $new }
+        elseif ($s.StartsWith("$name$Sep")) { $new + $s.Substring($name.Length) }
+        else { $s }
+    }
+    $rest  = @($script:Sections | Where-Object { $block -notcontains $_ })
+    $moved = @($block | ForEach-Object { & $map $_ })
+    if ($newParent) {
+        $pb = @($rest | Where-Object { $_ -eq $newParent -or $_.StartsWith("$newParent$Sep") })
+        $k  = [array]::IndexOf($rest, $pb[-1]) + 1
+    } else {
+        $k = $rest.Count
+    }
+    $list = @()
+    if ($k -gt 0) { $list += $rest[0..($k - 1)] }
+    $list += $moved
+    if ($k -lt $rest.Count) { $list += $rest[$k..($rest.Count - 1)] }
+    Set-SectionOrder $list
+
+    foreach ($t in $script:Tasks) { $t.Section = & $map ([string]$t.Section) }
+    $newCollapsed = @{}
+    foreach ($key in @($script:Collapsed.Keys)) {
+        $nk = if ($key.StartsWith('S:')) { 'S:' + (& $map $key.Substring(2)) } else { $key }
+        $newCollapsed[$nk] = $script:Collapsed[$key]
+    }
+    $script:Collapsed = $newCollapsed
+    if ($newParent) { Expand-SectionPath $newParent }               # so you can see where it went
+    Save-Data; Refresh-SectionCombo; Request-Refresh
+    return $new
+}
+
+# Small dialog: pick where to move a section
+function Show-ParentPicker([string]$name) {
+    $choices = @(Get-ParentChoices $name)
+    $dlg = New-Object System.Windows.Forms.Form
+    $dlg.Text = "Move '$(Get-SectionLeaf $name)' into"; $dlg.FormBorderStyle = 'FixedDialog'; $dlg.StartPosition = 'CenterParent'
+    $dlg.MinimizeBox = $false; $dlg.MaximizeBox = $false; $dlg.ShowInTaskbar = $false
+    $dlg.Font = $form.Font; $dlg.ClientSize = New-Object System.Drawing.Size(320, 300)
+
+    $lb = New-Object System.Windows.Forms.ListBox
+    $lb.Location = New-Object System.Drawing.Point(12, 12); $lb.Size = New-Object System.Drawing.Size(296, 240)
+    $lb.IntegralHeight = $false
+    [void]$lb.Items.Add('(Top level - not inside another section)')
+    foreach ($c in $choices) { [void]$lb.Items.Add((Format-SectionChoice $c)) }
+    $parent = Get-SectionParent $name
+    $lb.SelectedIndex = if ($parent) { [array]::IndexOf($choices, $parent) + 1 } else { 0 }
+
+    $ok = New-Object System.Windows.Forms.Button
+    $ok.Text = 'Move'; $ok.DialogResult = 'OK'; $ok.Width = 80; $ok.Location = New-Object System.Drawing.Point(142, 262)
+    $cancel = New-Object System.Windows.Forms.Button
+    $cancel.Text = 'Cancel'; $cancel.DialogResult = 'Cancel'; $cancel.Width = 80; $cancel.Location = New-Object System.Drawing.Point(228, 262)
+    $lb.Add_DoubleClick({ $dlg.DialogResult = 'OK' })
+    $dlg.Controls.AddRange(@($lb, $ok, $cancel)); $dlg.AcceptButton = $ok; $dlg.CancelButton = $cancel
+
+    $result = $null
+    if ($dlg.ShowDialog($form) -eq 'OK' -and $lb.SelectedIndex -ge 0) {
+        $target = if ($lb.SelectedIndex -eq 0) { '' } else { $choices[$lb.SelectedIndex - 1] }
+        $result = Move-SectionInto $name $target
+    }
+    $dlg.Dispose()
+    $result
+}
+
+function Show-SectionManager {
+    $dlg = New-Object System.Windows.Forms.Form
+    $dlg.Text = 'Sections'; $dlg.FormBorderStyle = 'FixedDialog'; $dlg.StartPosition = 'CenterParent'
+    $dlg.MinimizeBox = $false; $dlg.MaximizeBox = $false; $dlg.ShowInTaskbar = $false
+    $dlg.Font = $form.Font; $dlg.ClientSize = New-Object System.Drawing.Size(400, 300)
+
+    $lb = New-Object System.Windows.Forms.ListBox
+    $lb.Location = New-Object System.Drawing.Point(12, 12); $lb.Size = New-Object System.Drawing.Size(250, 276)
+    $lb.IntegralHeight = $false
+
+    $fill = {
+        param($select)
+        $lb.Items.Clear()
+        foreach ($s in $script:Sections) {
+            $n = @($script:Tasks | Where-Object { $_.Section -eq $s -and -not $_.Done }).Count
+            $indent = '      ' * (Get-SectionDepth $s)
+            $mark = if (Get-SectionDepth $s) { [string][char]0x2514 + ' ' } else { '' }
+            [void]$lb.Items.Add("$indent$mark$(Get-SectionLeaf $s)   ($n)")
+        }
+        if ($select -and $script:Sections.Contains($select)) { $lb.SelectedIndex = $script:Sections.IndexOf($select) }
+        elseif ($lb.Items.Count) { $lb.SelectedIndex = 0 }
+    }
+    $current = { if ($lb.SelectedIndex -ge 0) { [string]$script:Sections[$lb.SelectedIndex] } }
+
+    $script:dlgY = 12
+    $mk = {
+        param($text, [scriptblock]$action)
+        $b = New-Object System.Windows.Forms.Button
+        $b.Text = $text; $b.Width = 120; $b.Location = New-Object System.Drawing.Point(270, $script:dlgY)
+        $b.Add_Click($action)
+        $script:dlgY += 34
+        $dlg.Controls.Add($b)
+    }
+    & $mk 'Rename...'         { $s = & $current; if ($s) { $n = Rename-Section $s; & $fill $n } }
+    & $mk 'Add section...'    { $n = Add-Section; if ($n) { & $fill $n } }
+    & $mk 'Add subsection...' { $s = & $current; if ($s) { $n = Add-Section -Parent $s; if ($n) { & $fill $n } } }
+    & $mk 'Move up'           { $s = & $current; if ($s) { Move-Section $s -1; & $fill $s } }
+    & $mk 'Move down'         { $s = & $current; if ($s) { Move-Section $s 1; & $fill $s } }
+    & $mk 'Move into...'      { $s = & $current; if ($s) { $n = Show-ParentPicker $s; if ($n) { & $fill $n } } }
+    & $mk 'Delete...'         { $s = & $current; if ($s) { Remove-Section $s; & $fill $null } }
+
+    $close = New-Object System.Windows.Forms.Button
+    $close.Text = 'Close'; $close.Width = 120; $close.DialogResult = 'Cancel'
+    $close.Location = New-Object System.Drawing.Point(270, 264)
+    $dlg.Controls.Add($close); $dlg.CancelButton = $close
+
+    $lb.Add_DoubleClick({ $s = & $current; if ($s) { $n = Rename-Section $s; & $fill $n } })
+    $dlg.Controls.Add($lb)
+
+    & $fill $null
+    [void]$dlg.ShowDialog($form)
+    $dlg.Dispose()
+}
+
+# =====================================================================
+#  Menus
+# =====================================================================
+function New-MenuItem([string]$text, [scriptblock]$onClick, $tag) {
+    $mi = New-Object System.Windows.Forms.ToolStripMenuItem($text)
+    $mi.Tag = $tag
+    if ($onClick) { $mi.Add_Click($onClick) }
+    $mi
+}
+
+# Time of day used by the "morning" snooze options (Settings > Snooze; default 6:00 AM)
+function Get-SnoozeMorning {
+    try { [timespan]([string]$script:Settings.SnoozeTime) } catch { [timespan]'06:00' }
+}
+
+function Add-SnoozeItems($items) {
+    $at = (Get-Date).Date.Add((Get-SnoozeMorning)).ToString('h:mm tt').Replace(':00', '')   # e.g. "6 AM"
+    $opts = [ordered]@{
+        '1h'       = 'In 1 hour'
+        '3h'       = 'Later today (3 hours)'
+        'tomorrow' = "Tomorrow morning ($at)"
+        'monday'   = "Next Monday ($at)"
+        'week'     = "In a week ($at)"
+        'month'    = "In a month ($at)"
+    }
+    foreach ($k in $opts.Keys) { [void]$items.Add((New-MenuItem $opts[$k] { Snooze-Selected $this.Tag } $k)) }
+    [void]$items.Add((New-Object System.Windows.Forms.ToolStripSeparator))
+    [void]$items.Add((New-MenuItem 'Pick date and time...' { Snooze-Selected 'pick' } 'pick'))
+}
+
+# Snooze button menu
+$snoozeMenu = New-Object System.Windows.Forms.ContextMenuStrip
+Add-SnoozeItems $snoozeMenu.Items
+
+# Right-click menu for tasks
+$rowMenu      = New-Object System.Windows.Forms.ContextMenuStrip
+$miDone       = New-MenuItem 'Done / Undo' { Toggle-Done }
+$miSnooze     = New-MenuItem 'Snooze' $null
+Add-SnoozeItems $miSnooze.DropDownItems
+function Update-SnoozeMenus {
+    $snoozeMenu.Items.Clear(); Add-SnoozeItems $snoozeMenu.Items
+    $miSnooze.DropDownItems.Clear(); Add-SnoozeItems $miSnooze.DropDownItems
+}
+$miUnsnooze   = New-MenuItem 'Unsnooze' { Unsnooze-Selected }
+$miMove       = New-MenuItem 'Move to section' $null
+$miProject    = New-MenuItem 'Project' $null
+$miPriority   = New-MenuItem 'Priority' $null
+foreach ($p in 'Critical', 'High', 'Normal', 'Low') { [void]$miPriority.DropDownItems.Add((New-MenuItem $p { Set-SelectedProperty 'Priority' $this.Tag } $p)) }
+$miDue        = New-MenuItem 'Set due date...' { Set-SelectedDue }
+$miRepeat     = New-MenuItem 'Repeat' $null
+$miEdit       = New-MenuItem 'Edit title...' { Edit-Selected }
+$miDetails    = New-MenuItem 'Edit details' {
+    Update-DetailsFromSelection
+    if ($detNotes.Enabled) { $detNotes.Focus(); $detNotes.SelectionStart = $detNotes.TextLength }
+}
+$miDelete     = New-MenuItem 'Delete' { Remove-Selected }
+$rowMenu.Items.AddRange(@($miDone, $miSnooze, $miUnsnooze, (New-Object System.Windows.Forms.ToolStripSeparator),
+                          $miMove, $miProject, $miPriority, $miDue, $miRepeat, $miEdit, $miDetails, (New-Object System.Windows.Forms.ToolStripSeparator), $miDelete))
+# Right-clicking an up/down arrow: list every section in that direction to jump straight to
+$arrowMenu = New-Object System.Windows.Forms.ContextMenuStrip
+$script:ArrowTasks = @()
+function Show-ArrowMenu($lv, $item, [int]$dir, $pt) {
+    $t = $item.Tag
+    if (-not $t) { return }
+    $script:ArrowTasks = if ($item.Selected) { @(Get-SelectedTasks) } else { @($t) }
+    $i = $script:Sections.IndexOf([string]$t.Section)
+    $targets = if ($dir -lt 0) { @(for ($k = $i - 1; $k -ge 0; $k--) { $script:Sections[$k] }) }     # nearest first
+               else { @(for ($k = $i + 1; $k -lt $script:Sections.Count; $k++) { $script:Sections[$k] }) }
+    $arrowMenu.Items.Clear()
+    $head = New-Object System.Windows.Forms.ToolStripMenuItem($(if ($dir -lt 0) { 'Move up to:' } else { 'Move down to:' }))
+    $head.Enabled = $false
+    [void]$arrowMenu.Items.Add($head)
+    if (-not $targets.Count) {
+        $none = New-Object System.Windows.Forms.ToolStripMenuItem($(if ($dir -lt 0) { '(already in the first section)' } else { '(already in the last section)' }))
+        $none.Enabled = $false
+        [void]$arrowMenu.Items.Add($none)
+    }
+    foreach ($s in $targets) {
+        [void]$arrowMenu.Items.Add((New-MenuItem (Format-SectionChoice $s) { Move-TasksToSection $script:ArrowTasks $this.Tag } $s))
+    }
+    $arrowMenu.Show($lv, $pt)
+}
+
+function Move-TasksToSection($tasks, [string]$section) {
+    $tasks = @($tasks | Where-Object { $_ })
+    if (-not $tasks.Count -or -not $section) { return }
+    foreach ($t in $tasks) { $t.Section = $section }
+    Expand-SectionPath $section
+    $script:Reselect = @($tasks | ForEach-Object { $_.Id })
+    Save-Data; Request-Refresh
+}
+
+$rowMenu.Add_Opening({
+    # Right-click on an arrow shows the section list instead of the normal menu
+    $src = $rowMenu.SourceControl
+    if ($src -is [System.Windows.Forms.ListView]) {
+        $pt  = $src.PointToClient([System.Windows.Forms.Cursor]::Position)
+        $dir = Get-MoveClick $src $pt
+        if ($dir) {
+            $_.Cancel = $true
+            $item = $src.GetItemAt($pt.X, $pt.Y)
+            if ($item) { Show-ArrowMenu $src $item $dir $pt }
+            return
+        }
+    }
+    $sel = @(Get-SelectedTasks)
+    if ($sel.Count -eq 0) { $_.Cancel = $true; return }
+    $miUnsnooze.Visible = [bool](@($sel | Where-Object { $_.SnoozeUntil }).Count)
+    $miMove.DropDownItems.Clear()
+    foreach ($s in $script:Sections) { [void]$miMove.DropDownItems.Add((New-MenuItem $s { Set-SelectedProperty 'Section' $this.Tag } $s)) }
+    $miRepeat.DropDownItems.Clear()
+    $curRepeat = if ($sel.Count -eq 1) { [string]$sel[0].Repeat } else { '-' }
+    foreach ($r in $RepeatChoices) {
+        $mi = New-MenuItem $r { Set-SelectedRepeat $this.Tag } $r
+        $mi.Checked = ($r -eq $curRepeat) -or ($r -eq 'Does not repeat' -and $curRepeat -eq '')
+        [void]$miRepeat.DropDownItems.Add($mi)
+    }
+    $miProject.DropDownItems.Clear()
+    $current = if ($sel.Count -eq 1) { $sel[0].ProjectId } else { '-' }
+    $none = New-MenuItem '(No project)' { Set-SelectedProperty 'ProjectId' $null } $null
+    $none.Checked = (-not $current)
+    [void]$miProject.DropDownItems.Add($none)
+    foreach ($p in @($script:Projects | Where-Object { $_.Status -ne 'Completed' -or $_.Id -eq $current } | Sort-Object Name)) {
+        $mi = New-MenuItem ([string]$p.Name) { Set-SelectedProperty 'ProjectId' $this.Tag } $p.Id
+        $mi.Checked = ($p.Id -eq $current)
+        [void]$miProject.DropDownItems.Add($mi)
+    }
+})
+
+# Right-click menu for section headers
+$headerTip   = New-Object System.Windows.Forms.ToolTip
+$sectionMenu = New-Object System.Windows.Forms.ContextMenuStrip
+$sectionMenu.Items.AddRange(@(
+    (New-MenuItem 'Add a task here' { $sectionBox.SelectedItem = $script:MenuSection; $titleBox.Focus() }),
+    (New-Object System.Windows.Forms.ToolStripSeparator),
+    (New-MenuItem 'Rename section...' { [void](Rename-Section $script:MenuSection) }),
+    (New-MenuItem 'Add subsection...' { [void](Add-Section -Parent $script:MenuSection) }),
+    (New-MenuItem 'Move up' { Move-Section $script:MenuSection -1 }),
+    (New-MenuItem 'Move down' { Move-Section $script:MenuSection 1 }),
+    ($miMoveInto = New-MenuItem 'Move into' $null),
+    (New-MenuItem 'Delete section...' { Remove-Section $script:MenuSection }),
+    (New-Object System.Windows.Forms.ToolStripSeparator),
+    (New-MenuItem 'Add new section...' { [void](Add-Section) })
+))
+$sectionMenu.Add_Opening({
+    $src = $sectionMenu.SourceControl
+    if (-not $src -or -not $src.Tag -or -not $src.Tag.Section) { $_.Cancel = $true; return }
+    $script:MenuSection = $src.Tag.Section
+    # Build "Move into": top level, then every section outside this one
+    $miMoveInto.DropDownItems.Clear()
+    $parent = Get-SectionParent $script:MenuSection
+    $topItem = New-MenuItem '(Top level)' { [void](Move-SectionInto $script:MenuSection '') } ''
+    $topItem.Checked = -not $parent
+    [void]$miMoveInto.DropDownItems.Add($topItem)
+    [void]$miMoveInto.DropDownItems.Add((New-Object System.Windows.Forms.ToolStripSeparator))
+    foreach ($c in @(Get-ParentChoices $script:MenuSection)) {
+        $mi = New-MenuItem (Format-SectionChoice $c) { [void](Move-SectionInto $script:MenuSection $this.Tag) } $c
+        $mi.Checked = ($c -eq $parent)
+        [void]$miMoveInto.DropDownItems.Add($mi)
+    }
+})
+
+# =====================================================================
+#  Building the views
+# =====================================================================
+function Clear-OtherSelections($keep) {
+    if ([System.Windows.Forms.Control]::ModifierKeys -band [System.Windows.Forms.Keys]::Control) { return }
+    foreach ($l in $script:MainLists) { if (-not [object]::ReferenceEquals($l, $keep)) { $l.SelectedItems.Clear() } }
+}
+
+function Connect-ListEvents($lv) {
+    $lv.ContextMenuStrip = $rowMenu
+    $lv.ShowItemToolTips = $true                              # hover a task to preview its details
+    $lv.Add_SelectedIndexChanged({ Update-DetailsFromSelection })
+    $lv.Add_DoubleClick({
+        $pt = $this.PointToClient([System.Windows.Forms.Cursor]::Position)
+        if (Get-MoveClick $this $pt) { return }               # fast clicks on the arrows are not an edit
+        Invoke-DoubleClick
+    })
+    $lv.Add_MouseDown({ Clear-OtherSelections $this })
+    $lv.Add_MouseClick({
+        if ($_.Button -ne [System.Windows.Forms.MouseButtons]::Left) { return }
+        $dir = Get-MoveClick $this $_.Location
+        if (-not $dir) { return }
+        $item = $this.GetItemAt($_.X, $_.Y)
+        if (-not $item) { return }
+        # Move the whole selection if the clicked task is part of it, otherwise just the clicked task
+        $targets = if ($item.Selected) { @(Get-SelectedTasks) } else { @($item.Tag) }
+        Move-TaskSection $targets $dir
+    })
+    $lv.Add_KeyDown({
+        $e = $_                                   # keep the key event: inside 'switch' below, $_ means the key itself
+        if ($e.Control -and ($e.KeyCode -eq 'Up' -or $e.KeyCode -eq 'Down')) {
+            $e.Handled = $true; $e.SuppressKeyPress = $true
+            $dir = if ($e.KeyCode -eq 'Up') { -1 } else { 1 }
+            Move-TaskSection @(Get-SelectedTasks) $dir
+            return
+        }
+        switch ($e.KeyCode) {
+            'Delete' { $e.Handled = $true; Remove-Selected }
+            'Space'  { $e.Handled = $true; $e.SuppressKeyPress = $true; Toggle-Done }
+            'F2'     { $e.Handled = $true; Edit-Selected }
+            'S'      { $e.Handled = $true; $e.SuppressKeyPress = $true; $snoozeMenu.Show($snoozeBtn, 0, $snoozeBtn.Height) }
+        }
+    })
+}
+
+function New-SectionList($cols) {
+    $lv = New-Object System.Windows.Forms.ListView
+    $lv.View = 'Details'; $lv.FullRowSelect = $true; $lv.HideSelection = $false
+    $lv.HeaderStyle = 'None'; $lv.BorderStyle = 'None'; $lv.Scrollable = $false
+    $lv.SmallImageList = $rowImages; $lv.Margin = '3,0,3,0'
+    Add-Columns $lv $cols
+    Connect-ListEvents $lv
+    Enable-DetailsDraw $lv
+    Connect-WheelScroll $lv
+    $lv
+}
+
+# ---------------------------------------------------------------------
+#  Mouse wheel: the section lists and headings pass the wheel on to the
+#  main scrolling area, so it scrolls wherever the pointer is.
+# ---------------------------------------------------------------------
+function Scroll-Main([int]$delta) {
+    $step = [int]($RowHeight * 3)                                    # about three rows per notch
+    $y = [Math]::Abs($mainFlow.AutoScrollPosition.Y) - [int]([Math]::Round($delta / 120.0) * $step)
+    $max = [Math]::Max(0, $mainFlow.DisplayRectangle.Height - $mainFlow.ClientSize.Height)
+    $y = [Math]::Max(0, [Math]::Min($y, $max))
+    $mainFlow.AutoScrollPosition = New-Object System.Drawing.Point(0, $y)
+}
+
+function Connect-WheelScroll($ctrl) {
+    $ctrl.Add_MouseWheel({
+        Scroll-Main $_.Delta
+        if ($_ -is [System.Windows.Forms.HandledMouseEventArgs]) { $_.Handled = $true }
+    })
+}
+
+# ---------------------------------------------------------------------
+#  Size each section list to its real row height (it can differ from the
+#  estimate with display scaling), so the last task isn't cut off.
+# ---------------------------------------------------------------------
+$script:MeasuredRowHeight = 0
+function Fix-ListHeights {
+    foreach ($l in $script:MainLists) {
+        if (-not $l.Items.Count) { continue }
+        try {
+            if ($l.IsHandleCreated -and $l.Visible) {
+                $first = $l.GetItemRect(0)
+                if ($first.Height -gt 0) { $script:MeasuredRowHeight = $first.Height }
+                $last = $l.GetItemRect($l.Items.Count - 1)
+                $l.Height = $last.Bottom + 4
+                continue
+            }
+        } catch { }
+        $rh = [Math]::Max($RowHeight, $script:MeasuredRowHeight)
+        $l.Height = $l.Items.Count * $rh + 4
+    }
+}
+
+function Test-GroupCollapsed([string]$k) {
+    if ($script:Collapsed.ContainsKey($k)) { [bool]$script:Collapsed[$k] } else { $k -eq 'Completed' }
+}
+
+# Which tasks show on the Tasks tab: open ones, plus completed and/or snoozed ones when those boxes are ticked
+function Test-ShownOnTasksTab($t) {
+    if (-not (Test-Match $t)) { return $false }
+    if (Test-FinishedBeforeView $t) { return $false }                  # finished in an earlier week
+    if ($t.Done) { return [bool]$showDone.Checked }
+    if (Test-Snoozed $t) { return [bool]$showSnoozed.Checked }
+    $true
+}
+
+function Get-Groups {
+    $shown  = @($script:Tasks | Where-Object { Test-ShownOnTasksTab $_ })
+    $groups = @()
+    if ($script:GroupBy -eq 'Due date') {
+        $notDone = @($shown | Where-Object { -not $_.Done })
+        foreach ($b in 'Overdue', 'Today', 'Next 7 days', 'Later', 'No due date') {
+            $items = @($notDone | Where-Object { (Get-DueBucket $_) -eq $b })
+            $groups += @{ Key = "D:$b"; Name = $b; Section = $null; Items = $items; Total = $items.Count; Depth = 0; HasChildren = $false; Hidden = $false }
+        }
+        $done = @($shown | Where-Object { $_.Done })                 # no sections in this view, so completed get their own group
+        if ($showDone.Checked) {
+            $groups += @{ Key = 'Completed'; Name = 'Completed'; Section = $null; Items = $done; Total = $done.Count; Depth = 0; HasChildren = $false; Hidden = $false }
+        }
+    } else {
+        # Completed and snoozed tasks (when shown) stay in their own section.
+        # The count on each heading is open work only: active + snoozed (completed never counts).
+        $openWork = @($script:Tasks | Where-Object { -not $_.Done -and (Test-Match $_) })
+        foreach ($s in $script:Sections) {
+            $block = @(Get-SectionBlock $s)
+            $groups += @{
+                Key         = "S:$s"
+                Name        = Get-SectionLeaf $s
+                Section     = $s
+                Items       = @($shown | Where-Object { $_.Section -eq $s })
+                Total       = @($openWork | Where-Object { $block -contains $_.Section }).Count   # active + snoozed, incl. subsections
+                Visible     = @($shown | Where-Object { $block -contains $_.Section }).Count     # what's on screen, for auto-collapse
+                Depth       = Get-SectionDepth $s
+                HasChildren = Test-HasSubsections $s
+                Hidden      = Test-AncestorCollapsed $s
+            }
+        }
+    }
+    $groups
+}
+
+function Resize-Main {
+    $w = [Math]::Max(400, $mainFlow.Width - [System.Windows.Forms.SystemInformation]::VerticalScrollBarWidth - 10)
+    $cols = @(Get-ColumnSpec $script:GroupBy)
+    $colHeader.Width = $w
+    Set-ColumnWidths $colHeader $cols $w
+    foreach ($c in $mainFlow.Controls) {
+        $cw = $w - ($c.Margin.Left - 3)                       # subsections are indented via their left margin
+        $c.Width = $cw
+        if ($c -is [System.Windows.Forms.ListView]) { Set-ColumnWidths $c $cols $cw }
+    }
+}
+
+function Refresh-Main {
+    $pos  = $mainFlow.AutoScrollPosition
+    $mode = $script:GroupBy
+    $cols = @(Get-ColumnSpec $mode)
+
+    $mainFlow.SuspendLayout()
+    foreach ($c in @($mainFlow.Controls)) { $c.Dispose() }
+    $mainFlow.Controls.Clear()
+    $script:MainLists.Clear()
+
+    $colHeader.Columns.Clear()
+    Add-Columns $colHeader $cols
+
+    $autoClosed = @{}                                          # empty sections, collapsed automatically
+    foreach ($g in @(Get-Groups)) {
+        if ($g.Hidden) { continue }                            # a parent section is collapsed
+        if ($g.Section) {                                      # ...or a parent is empty and auto-collapsed
+            $p = Get-SectionParent $g.Section; $skip = $false
+            while ($p) { if ($autoClosed[$p]) { $skip = $true; break }; $p = Get-SectionParent $p }
+            if ($skip) { continue }
+        }
+        $count = @($g.Items).Count
+        if ($mode -eq 'Due date' -and $count -eq 0) { continue }
+
+        # Sections with nothing in them (including their subsections) collapse on their own.
+        # Clicking one opens it until the app is closed.
+        $isEmpty = [bool]$g.Section -and $g.Visible -eq 0
+        if ($isEmpty) {
+            $collapsed = -not $script:OpenEmpty.ContainsKey($g.Key)
+            if ($collapsed) { $autoClosed[$g.Section] = $true }
+        } else {
+            $collapsed = if ($script:Collapsed.ContainsKey($g.Key)) { [bool]$script:Collapsed[$g.Key] } else { $g.Key -eq 'Completed' }
+        }
+        $left = 3 + 22 * $g.Depth
+
+        $body = $null
+        if ($count -gt 0) {
+            $body = New-SectionList $cols
+            $body.BeginUpdate()
+            $open = @(Sort-Tasks @($g.Items | Where-Object { -not $_.Done }))
+            $done = @(Sort-Tasks @($g.Items | Where-Object { $_.Done }))   # completed at the bottom of the section
+            foreach ($t in $open + $done) { if ($t) { [void]$body.Items.Add((New-TaskRow $t $mode)) } }
+            $body.EndUpdate()
+            $body.Height = $count * [Math]::Max($RowHeight, $script:MeasuredRowHeight) + 4
+            [void]$script:MainLists.Add($body)
+        } elseif (-not $g.HasChildren) {
+            $body = New-Object System.Windows.Forms.Label
+            $body.Text = '      Nothing here yet. Add a task to this section, or use the arrows to move one in.'
+            $body.ForeColor = [System.Drawing.SystemColors]::GrayText; $body.Height = $RowHeight
+            $body.TextAlign = 'MiddleLeft'
+            Connect-WheelScroll $body
+        }
+        if ($body) { $body.Margin = "$left,0,3,0"; $body.Visible = -not $collapsed }
+
+        $hdr = New-Object System.Windows.Forms.Button
+        $hdr.FlatStyle = 'Flat'; $hdr.FlatAppearance.BorderSize = 0; $hdr.UseVisualStyleBackColor = $false
+        $hdr.BackColor = if ($g.Depth) { $subBack } else { $secBack }
+        $hdr.FlatAppearance.MouseOverBackColor = [System.Drawing.Color]::FromArgb(226, 232, 240)
+        $hdr.ForeColor = if ($g.Name -eq 'Overdue') { [System.Drawing.Color]::Firebrick }
+                         elseif ($isEmpty) { [System.Drawing.Color]::FromArgb(130, 140, 155) }
+                         else { $secText }
+        $hdr.Padding = '8,0,0,0'
+        $hdr.Font = $boldFont; $hdr.TextAlign = 'MiddleLeft'
+        $hdr.Height = if ($g.Depth) { $RowHeight + 4 } else { $RowHeight + 8 }
+        $top = if ($g.Depth) { 4 } else { 10 }
+        $hdr.Margin = "$left,$top,3,0"; $hdr.Cursor = [System.Windows.Forms.Cursors]::Hand; $hdr.TabStop = $false
+        $hdr.Text = Format-Header $g.Name $g.Total $collapsed
+        $hdr.Tag  = @{ Key = $g.Key; Section = $g.Section; IsEmpty = $isEmpty; Depth = $g.Depth }
+        $hdr.Add_Paint({                                             # blue accent bar on the left of each heading
+            $c = if ($this.Tag.IsEmpty) { $emptyAccent } elseif ($this.Tag.Depth) { $subAccent } else { $secAccent }
+            $br = New-Object System.Drawing.SolidBrush($c)
+            $_.Graphics.FillRectangle($br, 0, 0, 3, $this.Height); $br.Dispose()
+        })
+        if ($g.Section) {
+            $hdr.ContextMenuStrip = $sectionMenu
+            $headerTip.SetToolTip($hdr, 'Click to collapse or expand. Right-click to rename, add a subsection, reorder or delete.')
+        }
+        Connect-WheelScroll $hdr
+        $hdr.Add_Click({
+            $k = $this.Tag.Key
+            if ($this.Tag.IsEmpty) {
+                if ($script:OpenEmpty.ContainsKey($k)) { $script:OpenEmpty.Remove($k) } else { $script:OpenEmpty[$k] = $true }
+            } else {
+                $script:Collapsed[$k] = -not (Test-GroupCollapsed $k)
+                Save-Data
+            }
+            Request-Refresh
+        })
+
+        $mainFlow.Controls.Add($hdr)
+        if ($body) { $mainFlow.Controls.Add($body) }
+    }
+
+    Resize-Main
+    $mainFlow.ResumeLayout()
+    Fix-ListHeights
+    $mainFlow.PerformLayout()
+    $mainFlow.AutoScrollPosition = New-Object System.Drawing.Point([Math]::Abs($pos.X), [Math]::Abs($pos.Y))
+
+    # Keep moved tasks selected so you can keep pressing the arrows / Ctrl+Up / Ctrl+Down
+    if ($script:Reselect) {
+        foreach ($l in $script:MainLists) {
+            foreach ($it in $l.Items) {
+                if ($script:Reselect -contains $it.Tag.Id) {
+                    $it.Selected = $true; $it.Focused = $true
+                    $l.Focus(); $mainFlow.ScrollControlIntoView($l)
+                }
+            }
+        }
+        $script:Reselect = $null
+    }
+}
+
+function Resize-Snoozed { Set-ColumnWidths $snoozeList $SnoozeCols ($snoozeList.ClientSize.Width) }
+
+function Refresh-Snoozed {
+    $snoozeList.BeginUpdate()
+    $snoozeList.Items.Clear()
+    $items = @($script:Tasks | Where-Object { (Test-Snoozed $_) -and (Test-Match $_) } | Sort-Object { [datetime]$_.SnoozeUntil })
+    foreach ($t in $items) { [void]$snoozeList.Items.Add((New-TaskRow $t 'Snoozed')) }
+    $snoozeList.EndUpdate()
+    Resize-Snoozed
+}
+
+function Update-Status {
+    $open    = @($script:Tasks | Where-Object { -not $_.Done -and -not (Test-Snoozed $_) })
+    $overdue = @($open | Where-Object { (Get-TaskStatus $_) -eq 'Overdue' }).Count
+    $snoozed = @($script:Tasks | Where-Object { Test-Snoozed $_ }).Count
+    $openWork = $open.Count + $snoozed                                # active + snoozed; completed doesn't count
+    $mainTab.Text   = "Tasks ($openWork)"
+    $snoozeTab.Text = "Snoozed ($snoozed)"
+    $activeProjects = @($script:Projects | Where-Object { (Get-ProjectState $_) -eq 'Active' }).Count
+    $projTab.Text   = "Projects ($activeProjects)"
+    $openQuestions = @($script:Questions | Where-Object { -not $_.Answered }).Count
+    $questionTab.Text = "Questions ($openQuestions)"
+    $script:NavCount['Tasks'] = $openWork; $script:NavCount['Snoozed'] = $snoozed; $script:NavCount['Projects'] = $activeProjects
+    $script:NavCount['Questions'] = $openQuestions
+    $leaveDays = Get-LeaveDays $script:Leave
+    $script:NavCount['On Leave'] = if ($leaveDays) { Format-LeaveDays $leaveDays -Short } else { $null }
+    Update-Nav
+    $statusLabel.Text = "$($open.Count) open  |  $overdue overdue  |  $snoozed snoozed  |  $DataFile"
+}
+
+# =====================================================================
+#  Projects
+# =====================================================================
+function Get-Project($id) {
+    if (-not $id) { return $null }
+    $p = @($script:Projects | Where-Object { $_.Id -eq $id })[0]
+    if ($p) { return $p }
+    # Not in the week on screen: use the latest week that has it
+    foreach ($k in @($script:Weeks.Keys | Sort-Object -Descending)) {
+        $p = @($script:Weeks[$k].Projects | Where-Object { $_.Id -eq $id })[0]
+        if ($p) { return $p }
+    }
+    $null
+}
+
+# A project's tasks across all weeks up to the one on screen (latest copy of each), so finished work still counts
+function Get-ProjectTasks($p) { @(Get-TaskPool $script:ViewWeek | Where-Object { $_.ProjectId -eq $p.Id }) }
+
+# How a project is shown: Completed if you marked it so, or if it has tasks and every one is done.
+# (Adding a new open task, or un-ticking one, brings it back to its own status.)
+function Get-ProjectState($p) {
+    if ($p.Status -eq 'Completed') { return 'Completed' }
+    $tasks = @(Get-ProjectTasks $p)
+    if ($tasks.Count -and -not @($tasks | Where-Object { -not $_.Done }).Count) { return 'Completed' }
+    [string]$p.Status
+}
+
+function Get-SelectedProject {
+    if ($projList.SelectedItems.Count) { $projList.SelectedItems[0].Tag } else { $null }
+}
+
+function Refresh-ProjectCombo {
+    $currentId = if ($projectBox.SelectedIndex -gt 0) { $script:ProjectComboIds[$projectBox.SelectedIndex] } else { $null }
+    $projectBox.Items.Clear()
+    $ids = @($null)
+    [void]$projectBox.Items.Add('(No project)')
+    foreach ($p in @($script:Projects | Where-Object { $_.Status -ne 'Completed' } | Sort-Object Name)) {
+        [void]$projectBox.Items.Add([string]$p.Name); $ids += $p.Id
+    }
+    $script:ProjectComboIds = $ids
+    $i = [array]::IndexOf($ids, $currentId)
+    $projectBox.SelectedIndex = if ($currentId -and $i -gt 0) { $i } else { 0 }
+}
+
+function Resize-Projects {
+    Set-ColumnWidths $projList $ProjCols ($projList.ClientSize.Width)
+    Set-ColumnWidths $projTaskList $ProjTaskCols ($projTaskList.ClientSize.Width)
+}
+
+function Refresh-Projects {
+    $sel   = Get-SelectedProject
+    $selId = if ($script:SelectProjectId) { $script:SelectProjectId } elseif ($sel) { $sel.Id } else { $null }
+    $script:SelectProjectId = $null
+    $order = @{ 'Active' = 0; 'On hold' = 1; 'Completed' = 2 }
+    $today = (Get-Date).Date
+
+    $projList.BeginUpdate()
+    $projList.Items.Clear()
+    $shown = @($script:Projects | Where-Object { $showDoneProj.Checked -or (Get-ProjectState $_) -ne 'Completed' } |
+        Sort-Object @{ Expression = { $order[(Get-ProjectState $_)] } },
+                    @{ Expression = { if ($_.Due) { [datetime]$_.Due } else { [datetime]::MaxValue } } },
+                    @{ Expression = { [string]$_.Name } })
+    foreach ($p in $shown) {
+        $tasks = @(Get-ProjectTasks $p)
+        $total = $tasks.Count
+        $done  = @($tasks | Where-Object { $_.Done }).Count
+        $progress = if ($total) { "$done of $total done  ($([int](100 * $done / $total))%)" } else { 'No tasks yet' }
+        $next = @($tasks | Where-Object { -not $_.Done -and $_.Due } | Sort-Object { [datetime]$_.Due })[0]
+        $nextText = if ($next) { ([datetime]$next.Due).ToString('ddd M/d') + '   ' + $next.Title } else { '' }
+        $dueText  = if ($p.Due) { ([datetime]$p.Due).ToString('ddd M/d/yyyy') } else { '' }
+
+        $state = Get-ProjectState $p
+        $statusText = $state
+
+        $item = New-Object System.Windows.Forms.ListViewItem([string]$p.Name)
+        foreach ($c in @($statusText, $progress, $dueText, $nextText)) { [void]$item.SubItems.Add([string]$c) }
+        $item.Tag = $p
+        $item.ToolTipText = Get-NotePreview $p
+        if ($state -eq 'Completed') { $item.ForeColor = [System.Drawing.Color]::Gray; $item.Font = $strikeFont }
+        elseif ($state -eq 'On hold') { $item.ForeColor = [System.Drawing.Color]::DimGray }
+        elseif ($p.Due -and [datetime]$p.Due -lt $today) { $item.ForeColor = [System.Drawing.Color]::Firebrick }
+        else { $item.Font = $boldFont }
+        [void]$projList.Items.Add($item)
+        if ($selId -and $p.Id -eq $selId) { $item.Selected = $true; $item.Focused = $true }
+    }
+    $projList.EndUpdate()
+    if ($projList.SelectedItems.Count) { $projList.SelectedItems[0].EnsureVisible() }
+    Refresh-ProjectTasks
+}
+
+function Refresh-ProjectTasks {
+    $p = Get-SelectedProject
+    $projTaskList.BeginUpdate()
+    $projTaskList.Items.Clear()
+    if ($p) {
+        $tasks = @(Get-ProjectTasks $p | Where-Object { Test-Match $_ })
+        $projTaskLbl.Text = "  Tasks in '$($p.Name)'   (add one with 'Add task to project', or right-click any task > Project)"
+        $open = @(Sort-Tasks @($tasks | Where-Object { -not $_.Done }))
+        $done = @(Sort-Tasks @($tasks | Where-Object { $_.Done }))
+        foreach ($t in $open + $done) { if ($t) { [void]$projTaskList.Items.Add((New-TaskRow $t 'Project')) } }
+    } elseif ($script:Projects.Count) {
+        $projTaskLbl.Text = '  Select a project to see its tasks.'
+    } else {
+        $projTaskLbl.Text = "  No projects yet. Click 'New project...' to create one."
+    }
+    $projTaskList.EndUpdate()
+    Resize-Projects
+}
+
+function Show-ProjectDialog($p) {
+    $dlg = New-Object System.Windows.Forms.Form
+    $dlg.Text = if ($p) { 'Edit project' } else { 'New project' }
+    $dlg.FormBorderStyle = 'FixedDialog'; $dlg.StartPosition = 'CenterParent'
+    $dlg.MinimizeBox = $false; $dlg.MaximizeBox = $false; $dlg.ShowInTaskbar = $false
+    $dlg.Font = $form.Font; $dlg.ClientSize = New-Object System.Drawing.Size(400, 340)
+
+    function Add-DlgLabel($text, $x, $y) {
+        $l = New-Object System.Windows.Forms.Label
+        $l.Text = $text; $l.AutoSize = $true; $l.Location = New-Object System.Drawing.Point($x, $y)
+        $dlg.Controls.Add($l)
+    }
+    Add-DlgLabel 'Name' 12 10
+    $name = New-Object System.Windows.Forms.TextBox
+    $name.Location = New-Object System.Drawing.Point(12, 30); $name.Width = 376
+
+    Add-DlgLabel 'Status' 12 62
+    $status = New-Object System.Windows.Forms.ComboBox
+    $status.DropDownStyle = 'DropDownList'; $status.Location = New-Object System.Drawing.Point(12, 82); $status.Width = 160
+    [void]$status.Items.AddRange(@('Active', 'On hold', 'Completed'))
+
+    Add-DlgLabel 'Due date (optional)' 200 62
+    $due = New-Object System.Windows.Forms.DateTimePicker
+    $due.Format = 'Short'; $due.ShowCheckBox = $true; $due.Location = New-Object System.Drawing.Point(200, 82); $due.Width = 188
+
+    Add-DlgLabel 'Notes' 12 114
+    $notes = New-Object System.Windows.Forms.TextBox
+    $notes.Multiline = $true; $notes.AcceptsReturn = $true; $notes.ScrollBars = 'Vertical'
+    $notes.Location = New-Object System.Drawing.Point(12, 134); $notes.Size = New-Object System.Drawing.Size(376, 160)
+
+    $ok = New-Object System.Windows.Forms.Button
+    $ok.Text = 'OK'; $ok.Location = New-Object System.Drawing.Point(232, 304); $ok.Width = 75
+    $cancel = New-Object System.Windows.Forms.Button
+    $cancel.Text = 'Cancel'; $cancel.DialogResult = 'Cancel'; $cancel.Location = New-Object System.Drawing.Point(313, 304); $cancel.Width = 75
+    $ok.Add_Click({
+        if (-not $name.Text.Trim()) {
+            [void][System.Windows.Forms.MessageBox]::Show('Give the project a name.', 'Project')
+            $name.Focus(); return
+        }
+        $dlg.DialogResult = 'OK'
+    })
+    $dlg.Controls.AddRange(@($name, $status, $due, $notes, $ok, $cancel))
+    $dlg.CancelButton = $cancel
+
+    if ($p) {
+        $name.Text = [string]$p.Name; $status.SelectedItem = [string]$p.Status; $notes.Text = [string]$p.Notes
+        if ($p.Due) { $due.Value = [datetime]$p.Due; $due.Checked = $true } else { $due.Checked = $false }
+    } else {
+        $status.SelectedIndex = 0; $due.Checked = $false
+    }
+    if ($status.SelectedIndex -lt 0) { $status.SelectedIndex = 0 }
+
+    $result = $null
+    if ($dlg.ShowDialog($form) -eq 'OK') {
+        $result = @{
+            Name   = $name.Text.Trim()
+            Status = [string]$status.SelectedItem
+            Due    = $(if ($due.Checked) { $due.Value.ToString('yyyy-MM-dd') } else { $null })
+            Notes  = $notes.Text
+        }
+    }
+    $dlg.Dispose()
+    $result
+}
+
+function New-Project {
+    $r = Show-ProjectDialog $null
+    if (-not $r) { return }
+    $p = [pscustomobject]@{
+        Id = [guid]::NewGuid().ToString(); Name = $r.Name; Status = $r.Status; Due = $r.Due
+        Notes = $r.Notes; Created = (Get-Date).ToString('yyyy-MM-dd')
+    }
+    [void]$script:Projects.Add($p)
+    if ($p.Status -eq 'Completed') { $showDoneProj.Checked = $true }
+    $script:SelectProjectId = $p.Id
+    Save-Data; Refresh-ProjectCombo; Request-Refresh
+}
+
+function Edit-Project {
+    $p = Get-SelectedProject
+    if (-not $p) { $statusLabel.Text = 'Select a project first.'; return }
+    $r = Show-ProjectDialog $p
+    if (-not $r) { return }
+    $p.Name = $r.Name; $p.Status = $r.Status; $p.Due = $r.Due; $p.Notes = $r.Notes
+    if ($p.Status -eq 'Completed') { $showDoneProj.Checked = $true }
+    $script:SelectProjectId = $p.Id
+    Save-Data; Refresh-ProjectCombo; Request-Refresh
+}
+
+function Remove-Project {
+    $p = Get-SelectedProject
+    if (-not $p) { $statusLabel.Text = 'Select a project first.'; return }
+    $count = @(Get-ProjectTasks $p).Count
+    $msg = "Delete project '$($p.Name)'?"
+    if ($count) { $msg += "`n`nIts $count task(s) will be kept, just no longer linked to a project." }
+    if ([System.Windows.Forms.MessageBox]::Show($msg, 'Delete project', 'YesNo', 'Question') -ne 'Yes') { return }
+    foreach ($t in $script:Tasks) { if ($t.ProjectId -eq $p.Id) { $t.ProjectId = $null } }
+    for ($i = $script:Projects.Count - 1; $i -ge 0; $i--) { if ($script:Projects[$i].Id -eq $p.Id) { $script:Projects.RemoveAt($i) } }
+    Save-Data; Refresh-ProjectCombo; Request-Refresh
+}
+
+function Add-TaskToSelectedProject {
+    $p = Get-SelectedProject
+    if (-not $p) { $statusLabel.Text = 'Select a project first.'; return }
+    if ($p.Status -eq 'Completed') { $statusLabel.Text = 'That project is completed. Set it back to Active to add tasks.'; return }
+    $i = [array]::IndexOf($script:ProjectComboIds, $p.Id)
+    if ($i -gt 0) { $projectBox.SelectedIndex = $i }
+    $titleBox.Focus()
+    $statusLabel.Text = "Type the task and press Enter. It will be added to '$($p.Name)'."
+}
+
+# =====================================================================
+#  Reports
+# =====================================================================
+function Get-ReportRange([string]$period) {
+    $today = (Get-Date).Date
+    switch ($period) {
+        'Today'      { $s = $today; $e = $today }
+        'This week'  {
+            $first = [int](Get-Culture).DateTimeFormat.FirstDayOfWeek          # Sunday in the US, Monday in many other places
+            $s = $today.AddDays(-((([int]$today.DayOfWeek) - $first + 7) % 7)); $e = $s.AddDays(6)
+        }
+        'Last week'  {
+            $first = [int](Get-Culture).DateTimeFormat.FirstDayOfWeek
+            $s = $today.AddDays(-((([int]$today.DayOfWeek) - $first + 7) % 7) - 7); $e = $s.AddDays(6)
+        }
+        'This month' { $s = New-Object DateTime($today.Year, $today.Month, 1); $e = $s.AddMonths(1).AddDays(-1) }
+        'Last month' { $s = (New-Object DateTime($today.Year, $today.Month, 1)).AddMonths(-1); $e = $s.AddMonths(1).AddDays(-1) }
+        default      { $s = New-Object DateTime($today.Year, 1, 1); $e = New-Object DateTime($today.Year, 12, 31) }
+    }
+    @{ Name = $period; Start = $s; End = $e }
+}
+
+function Test-InRange($value, $r) {
+    if (-not $value) { return $false }
+    $d = ([datetime]$value).Date
+    ($d -ge $r.Start) -and ($d -le $r.End)
+}
+
+# Completed = finished during the period. Open = not done, and added or due during the period, or overdue.
+function Get-Report {
+    $r = Get-ReportRange ([string]$periodBox.SelectedItem)
+    $today = (Get-Date).Date
+    $pool = Get-TaskPool                                               # every week (latest copy of each task)
+    $completed = @($pool | Where-Object { $_.Done -and (Test-InRange $_.DoneDate $r) -and (Test-Match $_) } |
+                   Sort-Object @{ Expression = { [datetime]$_.DoneDate }; Descending = $true }, @{ Expression = { [string]$_.Title } })
+    $open = @()
+    if (-not $onlyDone.Checked) {
+        $open = @(Sort-Tasks @($pool | Where-Object {
+            -not $_.Done -and (Test-Match $_) -and (
+                (Test-InRange $_.Created $r) -or (Test-InRange $_.Due $r) -or ($_.Due -and [datetime]$_.Due -lt $today))
+        }))
+    }
+    # Questions: answered during the period, plus (unless "Only show completed") those still open
+    $qPool = Get-QuestionPool
+    $qAnswered = @($qPool | Where-Object { $_.Answered -and (Test-InRange $_.AnsweredDate $r) -and (Test-Match $_) } |
+                   Sort-Object { [string]$_.AnsweredDate } -Descending)
+    $qOpen = @()
+    if (-not $onlyDone.Checked) {
+        $qOpen = @($qPool | Where-Object { -not $_.Answered -and (Test-Match $_) -and (-not $_.Created -or ([datetime]$_.Created).Date -le $r.End) } |
+                   Sort-Object { [string]$_.Created })
+    }
+    @{ Range = $r; Completed = $completed; Open = $open; QAnswered = $qAnswered; QOpen = $qOpen; Leave = @(Get-LeaveForRange $r) }
+}
+
+function Get-ReportLeaveDays($rep) {
+    $n = 0.0
+    foreach ($e in @($rep.Leave)) { if ($e.Part -eq 'All day') { $n += 1 } elseif ($e.Part -in 'AM', 'PM') { $n += 0.5 } }
+    $n
+}
+
+function Get-QuestionStatusText($q) {
+    if ($q.Answered) { 'Answered ' + $(if ($q.AnsweredDate) { ([datetime]$q.AnsweredDate).ToString('ddd M/d') } else { '' }) } else { 'Open' }
+}
+
+function Get-QuestionCountText($rep) {
+    if ($onlyDone.Checked) { "$($rep.QAnswered.Count) answered" } else { "$($rep.QAnswered.Count) answered, $($rep.QOpen.Count) open" }
+}
+
+function Get-ReportStatus($t) {
+    if ($t.Done) { return 'Completed ' + $(if ($t.DoneDate) { ([datetime]$t.DoneDate).ToString('ddd M/d') } else { '' }) }
+    if (Test-Snoozed $t) {                                             # e.g. "Snoozed until Mon 12/14 6 AM"
+        $u = [datetime]$t.SnoozeUntil
+        $time = if ($u.Minute) { $u.ToString('h:mm tt') } else { $u.ToString('h tt') }
+        return 'Snoozed until ' + $u.ToString('ddd M/d') + ' ' + $time
+    }
+    Get-TaskStatus $t
+}
+
+function Get-ReportRow($t) {
+    $proj = Get-Project $t.ProjectId
+    [pscustomobject][ordered]@{
+        Task     = [string]$t.Title
+        Project  = $(if ($proj) { [string]$proj.Name } else { '' })
+        Section  = [string]$t.Section
+        Priority = [string]$t.Priority
+        Due      = $(if ($t.Due) { ([datetime]$t.Due).ToString('ddd M/d/yyyy') } else { '' })
+        Status   = Get-ReportStatus $t
+        Added    = $(if ($t.Created) { ([datetime]$t.Created).ToString('M/d/yyyy') } else { '' })
+        Repeats  = $(if ($t.PSObject.Properties.Name -contains 'Repeat' -and $t.Repeat) { [string]$t.Repeat } else { '' })
+        Details  = Get-ReportDetails $t
+    }
+}
+
+# Report details setting: None, Partial (default) or Full
+function Get-ReportDetailsMode {
+    switch ([string]$reportDetailsBox.SelectedItem) { "Don't show" { 'None' } 'Full' { 'Full' } default { 'Partial' } }
+}
+
+function Get-ReportDetails($t) {
+    switch (Get-ReportDetailsMode) {
+        'None'  { '' }
+        'Full'  { ([string]$t.Notes).Trim() }
+        default {
+            $s = Get-InlineDetails $t
+            if ($s.Length -gt 120) { $s.Substring(0, 117).TrimEnd() + '...' } else { $s }
+        }
+    }
+}
+
+# Breaks text into lines of at most $max characters, at spaces where possible
+function Split-WrapText([string]$text, [int]$max) {
+    foreach ($para in ($text -split "`r?`n")) {
+        $line = ''
+        foreach ($word in ($para -split ' ')) {
+            while ($word.Length -gt $max) {                             # very long words
+                if ($line) { $line; $line = '' }
+                $word.Substring(0, $max); $word = $word.Substring($max)
+            }
+            if (-not $line) { $line = $word }
+            elseif (($line.Length + 1 + $word.Length) -le $max) { $line += ' ' + $word }
+            else { $line; $line = $word }
+        }
+        $line
+    }
+}
+
+function Get-CountText($done, $open) {
+    if ($onlyDone.Checked) { "$done completed" } else { "$done completed, $open open" }
+}
+
+function Test-BySection { [string]$reportGroupBox.SelectedItem -eq 'Sections' }
+
+# The groups shown in the report list: one per section/subsection (default), or Completed / Open
+function Get-ReportGroups($rep) {
+    $groups = @()
+    if (Test-BySection) {
+        $all = @($rep.Completed) + @($rep.Open)
+        $known = @{}
+        foreach ($s in $script:Sections) {
+            $known[$s] = $true
+            $done = @($rep.Completed | Where-Object { $_.Section -eq $s })
+            $open = @($rep.Open | Where-Object { $_.Section -eq $s })
+            if (-not ($done.Count + $open.Count)) { continue }
+            $groups += @{ Title = "$($s.ToUpper())      ($(Get-CountText $done.Count $open.Count))"; Tasks = @($done + $open) }
+        }
+        $other = @($all | Where-Object { -not $known.ContainsKey([string]$_.Section) })
+        if ($other.Count) { $groups += @{ Title = "Other ($($other.Count))"; Tasks = $other } }
+    } else {
+        $groups += @{ Title = "Completed ($($rep.Completed.Count))"; Tasks = @($rep.Completed) }
+        if (-not $onlyDone.Checked) { $groups += @{ Title = "Open ($($rep.Open.Count))"; Tasks = @($rep.Open) } }
+    }
+    $groups
+}
+
+function Refresh-Report {
+    $rep = Get-Report
+    $r = $rep.Range
+    $today = (Get-Date).Date
+    $overdue = @($rep.Open | Where-Object { $_.Due -and [datetime]$_.Due -lt $today }).Count
+    $rangeText = if ($r.Start -eq $r.End) { $r.Start.ToString('dddd M/d/yyyy') } else { $r.Start.ToString('ddd M/d/yyyy') + '  to  ' + $r.End.ToString('ddd M/d/yyyy') }
+    $counts = "$($rep.Completed.Count) completed"
+    if (-not $onlyDone.Checked) { $counts += "   |   $($rep.Open.Count) open ($overdue overdue)" }
+    $note = if ($onlyDone.Checked) { 'Showing tasks completed in this period.' } else { 'Open = not done yet, and added or due in this period, or overdue.' }
+    if (@($rep.QAnswered).Count + @($rep.QOpen).Count) { $counts += "   |   Questions: $(Get-QuestionCountText $rep)" }
+    $leaveDays = Get-ReportLeaveDays $rep
+    if ($leaveDays) { $counts = "On leave: $(Format-LeaveDays $leaveDays)   |   " + $counts }
+    $reportSummary.Text = "$($r.Name):  $rangeText`n$counts`n$note"
+
+    $reportList.BeginUpdate()
+    $reportList.Items.Clear(); $reportList.Groups.Clear()
+
+    # On leave: always the first section
+    if (@($rep.Leave).Count) {
+        $lg = New-Object System.Windows.Forms.ListViewGroup("ON LEAVE ($(Format-LeaveDays $leaveDays))")
+        [void]$reportList.Groups.Add($lg)
+        foreach ($e in $rep.Leave) {
+            $item = New-Object System.Windows.Forms.ListViewItem($e.Date.ToString('dddd M/d'))
+            foreach ($v in @('', '', '', '', $e.Part, '')) { [void]$item.SubItems.Add([string]$v) }
+            $item.Tag = $e; $item.Group = $lg; $item.ToolTipText = $e.Notes
+            $item.ForeColor = [System.Drawing.Color]::FromArgb(91, 33, 182)       # purple, so leave stands apart from tasks
+            [void]$reportList.Items.Add($item)
+        }
+    }
+    foreach ($g in @(Get-ReportGroups $rep)) {
+        $lvg = New-Object System.Windows.Forms.ListViewGroup([string]$g.Title)
+        [void]$reportList.Groups.Add($lvg)
+        foreach ($t in $g.Tasks) {
+            if (-not $t) { continue }
+            $row = Get-ReportRow $t
+            $item = New-Object System.Windows.Forms.ListViewItem((Get-RowTitle $t))
+            foreach ($v in @($row.Project, $row.Section, $row.Priority, $row.Due, $row.Status, $row.Added)) { [void]$item.SubItems.Add([string]$v) }
+            $item.Tag = $t; $item.Group = $lvg; $item.ToolTipText = Get-NotePreview $t
+            $pb = Get-PriorityBack $t
+            if (-not $pb.IsEmpty) { $item.BackColor = $pb; $item.Font = $boldFont }
+            if ($t.Done) { $item.ForeColor = [System.Drawing.Color]::DimGray }
+            elseif ($row.Status -eq 'Overdue') { $item.ForeColor = [System.Drawing.Color]::Firebrick }
+            elseif ($row.Status -eq 'Due today') { $item.ForeColor = [System.Drawing.Color]::DarkOrange }
+            if ($t.Repeat -and -not $t.Done) { $item.ForeColor = $repeatColor }        # repeating tasks: blue text
+            if ($t.Priority -eq 'Critical' -and -not $t.Done) { $item.ForeColor = [System.Drawing.Color]::Black }
+            [void]$reportList.Items.Add($item)
+
+            # Full details: extra grey lines under the task, wrapped to the list width
+            if ((Get-ReportDetailsMode) -eq 'Full' -and $row.Details) {
+                $max = [Math]::Max(40, [int](($reportList.ClientSize.Width - 60) / 7))
+                foreach ($line in @(Split-WrapText $row.Details $max)) {
+                    $d = New-Object System.Windows.Forms.ListViewItem([string]$line)
+                    $d.Name = 'detail'; $d.Group = $lvg
+                    [void]$reportList.Items.Add($d)
+                }
+            }
+        }
+    }
+
+    # Questions section, always at the end of the report
+    $allQ = @($rep.QAnswered) + @($rep.QOpen)
+    if ($allQ.Count) {
+        $qg = New-Object System.Windows.Forms.ListViewGroup("Questions ($(Get-QuestionCountText $rep))")
+        [void]$reportList.Groups.Add($qg)
+        foreach ($q in $allQ) {
+            if (-not $q) { continue }
+            $item = New-Object System.Windows.Forms.ListViewItem([string]$q.Title)
+            $askText = if ($q.Ask) { "Ask: $($q.Ask)" } else { '' }
+            $asked = if ($q.Created) { ([datetime]$q.Created).ToString('M/d/yyyy') } else { '' }
+            foreach ($v in @('', $askText, '', '', (Get-QuestionStatusText $q), $asked)) { [void]$item.SubItems.Add([string]$v) }
+            $item.Tag = $q; $item.Group = $qg; $item.ToolTipText = Get-NotePreview $q
+            if ($q.Answered) { $item.ForeColor = [System.Drawing.Color]::DimGray } else { $item.Font = $boldFont }
+            [void]$reportList.Items.Add($item)
+            $answer = Get-ReportDetails $q
+            if ((Get-ReportDetailsMode) -eq 'Full' -and $answer) {
+                $max = [Math]::Max(40, [int](($reportList.ClientSize.Width - 60) / 7))
+                foreach ($line in @(Split-WrapText $answer $max)) {
+                    $d = New-Object System.Windows.Forms.ListViewItem([string]$line)
+                    $d.Name = 'detail'; $d.Group = $qg
+                    [void]$reportList.Items.Add($d)
+                }
+            }
+        }
+    }
+
+    if (-not $reportList.Items.Count) {
+        $empty = New-Object System.Windows.Forms.ListViewItem('  No tasks in this period.')
+        $empty.ForeColor = [System.Drawing.SystemColors]::GrayText
+        [void]$reportList.Items.Add($empty)
+    }
+    $reportList.EndUpdate()
+    Set-ColumnWidths $reportList $ReportCols ($reportList.ClientSize.Width)
+}
+
+# Check boxes for the copied report: same-width symbols so the lines line up in any font
+$BoxChecked = [string][char]0x2611                                     # ballot box with check
+$BoxEmpty   = [string][char]0x2610                                     # empty ballot box
+
+function Get-ReportLine($t, [string]$indent) {
+    $row = Get-ReportRow $t
+    $rpt = if ($row.Repeats) { " ($($row.Repeats))" } else { '' }       # e.g. "(Daily)" for repeating tasks
+    if ($t.Done) {
+        $line = "$indent$BoxChecked $($row.Task)$rpt   - $($row.Status)"
+    } else {
+        $due  = if ($row.Due) { "   - due $($row.Due)" } else { '' }
+        $flag = if ($row.Status -in 'Overdue', 'Due today' -or $row.Status -like 'Snoozed*') { " [$($row.Status)]" } else { '' }
+        $line = "$indent$BoxEmpty $($row.Task)$rpt$due$flag"
+    }
+    if ($row.Project) { $line += "   (project: $($row.Project))" }
+    if ($row.Details) {                                                 # partial = one short line, full = every line
+        foreach ($dl in @(Split-WrapText $row.Details 100)) { $line += "`r`n$indent      $dl" }
+    }
+    $line
+}
+
+function Get-ReportText {
+    $rep = Get-Report; $r = $rep.Range
+    $sb = New-Object System.Text.StringBuilder
+    $rangeText = if ($r.Start -eq $r.End) { $r.Start.ToString('dddd M/d/yyyy') } else { $r.Start.ToString('ddd M/d/yyyy') + ' to ' + $r.End.ToString('ddd M/d/yyyy') }
+    [void]$sb.AppendLine("Task report - $($r.Name) ($rangeText)")
+    [void]$sb.AppendLine((Get-CountText $rep.Completed.Count $rep.Open.Count))
+
+    if (@($rep.Leave).Count) {                                         # On leave comes first
+        [void]$sb.AppendLine('')
+        [void]$sb.AppendLine("ON LEAVE ($(Format-LeaveDays (Get-ReportLeaveDays $rep)))")
+        foreach ($e in $rep.Leave) {
+            $noteText = if ($e.Notes) { "   - $($e.Notes)" } else { '' }
+            [void]$sb.AppendLine("  $($e.Date.ToString('ddd M/d')):  $($e.Part)$noteText")
+        }
+    }
+
+    if (Test-BySection) {
+        # Indented outline: sections, their subsections, and the tasks in each
+        foreach ($s in $script:Sections) {
+            $block = @(Get-SectionBlock $s)
+            $bDone = @($rep.Completed | Where-Object { $block -contains $_.Section })
+            $bOpen = @($rep.Open | Where-Object { $block -contains $_.Section })
+            if (-not ($bDone.Count + $bOpen.Count)) { continue }      # nothing here or in its subsections
+            $indent = '    ' * (Get-SectionDepth $s)
+            if (-not (Get-SectionParent $s)) { [void]$sb.AppendLine('') }
+            [void]$sb.AppendLine("$indent$((Get-SectionLeaf $s).ToUpper())  ($(Get-CountText $bDone.Count $bOpen.Count))")
+            foreach ($t in @($rep.Completed | Where-Object { $_.Section -eq $s }) + @($rep.Open | Where-Object { $_.Section -eq $s })) {
+                if ($t) { [void]$sb.AppendLine((Get-ReportLine $t "$indent  ")) }
+            }
+        }
+        if (-not ($rep.Completed.Count + $rep.Open.Count)) { [void]$sb.AppendLine(''); [void]$sb.AppendLine('(no tasks in this period)') }
+    } else {
+        foreach ($g in @(Get-ReportGroups $rep)) {
+            [void]$sb.AppendLine('')
+            [void]$sb.AppendLine(([string]$g.Title).ToUpper())
+            foreach ($t in $g.Tasks) { if ($t) { [void]$sb.AppendLine((Get-ReportLine $t '  ')) } }
+            if (-not @($g.Tasks).Count) { [void]$sb.AppendLine('  (none)') }
+        }
+    }
+
+    # Questions, at the end
+    $allQ = @($rep.QAnswered) + @($rep.QOpen)
+    if ($allQ.Count) {
+        [void]$sb.AppendLine('')
+        [void]$sb.AppendLine("QUESTIONS ($(Get-QuestionCountText $rep))")
+        foreach ($q in $allQ) {
+            if (-not $q) { continue }
+            $mark = if ($q.Answered) { $BoxChecked } else { $BoxEmpty }
+            $who  = if ($q.Ask) { "   (ask $($q.Ask))" } else { '' }
+            $line = "  $mark $($q.Title)$who   - $(Get-QuestionStatusText $q)"
+            $answer = Get-ReportDetails $q
+            if ($answer) { foreach ($dl in @(Split-WrapText $answer 100)) { $line += "`r`n        $dl" } }
+            [void]$sb.AppendLine($line)
+        }
+    }
+    $sb.ToString()
+}
+
+function Copy-Report {
+    $text = Get-ReportText
+    try { Set-Clipboard -Value $text } catch { [System.Windows.Forms.Clipboard]::SetText($text) }
+    $statusLabel.Text = 'Report copied. Paste it into an email or document.'
+}
+
+function Export-Report {
+    $rep = Get-Report
+    $dlg = New-Object System.Windows.Forms.SaveFileDialog
+    $dlg.Filter = 'CSV file (*.csv)|*.csv'
+    $dlg.FileName = "Task report - $($rep.Range.Name) - $((Get-Date).ToString('yyyy-MM-dd')).csv"
+    $dlg.InitialDirectory = [Environment]::GetFolderPath('MyDocuments')
+    if ($dlg.ShowDialog($form) -ne 'OK') { return }
+
+    $rows = @()
+    if (Test-BySection) {
+        # Rows in section order, with the top-level section and subsection in their own columns
+        foreach ($g in @(Get-ReportGroups $rep)) {
+            foreach ($t in $g.Tasks) {
+                if (-not $t) { continue }
+                $row = Get-ReportRow $t
+                $parts = ([string]$t.Section) -split [regex]::Escape($Sep)
+                $rows += [pscustomobject][ordered]@{
+                    'Top section' = $parts[0]
+                    Subsection    = $(if ($parts.Count -gt 1) { ($parts[1..($parts.Count - 1)]) -join ' > ' } else { '' })
+                    Group         = $(if ($t.Done) { 'Completed' } else { 'Open' })
+                    Task = $row.Task; Repeats = $row.Repeats; Project = $row.Project; Priority = $row.Priority; Due = $row.Due
+                    Status = $row.Status; Added = $row.Added; Details = $row.Details
+                }
+            }
+        }
+    } else {
+        foreach ($t in $rep.Completed) { $rows += (Get-ReportRow $t | Select-Object @{ n = 'Group'; e = { 'Completed' } }, *) }
+        foreach ($t in $rep.Open)      { $rows += (Get-ReportRow $t | Select-Object @{ n = 'Group'; e = { 'Open' } }, *) }
+    }
+    # Questions go at the end, using the same columns as the task rows
+    $qs = @($rep.QAnswered) + @($rep.QOpen)
+    if ($qs.Count) {
+        $names = if ($rows.Count) { @($rows[0].PSObject.Properties.Name) } else { @('Group', 'Task', 'Section', 'Status', 'Added', 'Details') }
+        foreach ($q in $qs) {
+            if (-not $q) { continue }
+            $h = [ordered]@{}
+            foreach ($n in $names) { $h[$n] = '' }
+            $askText = if ($q.Ask) { "Ask: $($q.Ask)" } else { '' }
+            $vals = @{
+                'Group' = 'Question'; 'Top section' = 'Questions'; 'Subsection' = $askText; 'Section' = $askText
+                'Task' = [string]$q.Title; 'Status' = (Get-QuestionStatusText $q)
+                'Added' = $(if ($q.Created) { ([datetime]$q.Created).ToString('M/d/yyyy') } else { '' })
+                'Details' = (Get-ReportDetails $q)
+            }
+            foreach ($k in $vals.Keys) { if ($h.Contains($k)) { $h[$k] = $vals[$k] } }
+            $rows += [pscustomobject]$h
+        }
+    }
+    # On leave rows go first, using the same columns
+    if (@($rep.Leave).Count) {
+        $names = if ($rows.Count) { @($rows[0].PSObject.Properties.Name) } else { @('Group', 'Task', 'Status', 'Details') }
+        $leaveRows = @()
+        foreach ($e in $rep.Leave) {
+            $h = [ordered]@{}
+            foreach ($n in $names) { $h[$n] = '' }
+            $vals = @{ 'Group' = 'On leave'; 'Top section' = 'On leave'; 'Task' = $e.Date.ToString('ddd M/d/yyyy'); 'Status' = $e.Part; 'Details' = $e.Notes }
+            foreach ($k in $vals.Keys) { if ($h.Contains($k)) { $h[$k] = $vals[$k] } }
+            $leaveRows += [pscustomobject]$h
+        }
+        $rows = @($leaveRows) + @($rows)
+    }
+    if (-not $rows.Count) { $rows = @([pscustomobject]@{ Group = ''; Task = '(no tasks in this period)' }) }
+    if ((Get-ReportDetailsMode) -eq 'None') { $rows = @($rows | Select-Object -Property * -ExcludeProperty Details) }
+    $rows | Export-Csv -Path $dlg.FileName -NoTypeInformation -Encoding UTF8
+    $statusLabel.Text = "Report saved to $($dlg.FileName)"
+}
+
+# =====================================================================
+#  Daily briefing (Critical and High priority tasks)
+# =====================================================================
+function Get-BriefingTasks {
+    $rank = @{ Critical = 0; High = 1 }
+    @(Get-CurrentWeekTasks | Where-Object { -not $_.Done -and ($_.Priority -eq 'Critical' -or $_.Priority -eq 'High') } |
+        Sort-Object @{ Expression = { $rank[[string]$_.Priority] } },
+                    @{ Expression = { if ($_.Due) { [datetime]$_.Due } else { [datetime]::MaxValue } } },
+                    @{ Expression = { [string]$_.Title } })
+}
+
+function Get-BriefingTime {
+    try { [timespan]([string]$script:Settings.BriefingTime) } catch { [timespan]'06:00' }
+}
+
+# Opens the task in the main window: Tasks tab, its section expanded, selected, details showing
+function Open-Task($t) {
+    if (-not $t) { return }
+    # Switch to the week that holds this task if it isn't the one on screen
+    $inView = $false
+    foreach ($x in $script:Tasks) { if ([object]::ReferenceEquals($x, $t)) { $inView = $true; break } }
+    if (-not $inView) {
+        foreach ($k in @($script:Weeks.Keys)) {
+            foreach ($x in $script:Weeks[$k].Tasks) { if ([object]::ReferenceEquals($x, $t)) { Set-ViewWeek $k; break } }
+        }
+    }
+    if ($form.WindowState -eq 'Minimized') { $form.WindowState = 'Normal' }
+    $form.Activate()
+    if (Test-Snoozed $t) { $tabs.SelectedTab = $snoozeTab }
+    else {
+        $tabs.SelectedTab = $mainTab
+        if ($script:GroupBy -eq 'Section') { Expand-SectionPath $t.Section }
+        $script:Reselect = @($t.Id)
+    }
+    Show-Details $t
+    Request-Refresh
+}
+
+function Show-Briefing([switch]$Manual, [switch]$Startup) {
+    $tasks = @(Get-BriefingTasks)
+    if (-not $tasks.Count) {
+        if ($Manual) { [void][System.Windows.Forms.MessageBox]::Show('You have no open Critical or High priority tasks.', 'Daily briefing') }
+        elseif (-not $Startup) { Show-Notice 'Daily briefing' 'No Critical or High priority tasks today.' }
+        return
+    }
+    $crit  = @($tasks | Where-Object { $_.Priority -eq 'Critical' }).Count
+    $high  = $tasks.Count - $crit
+    $today = (Get-Date).Date
+
+    $dlg = New-Object System.Windows.Forms.Form
+    $dlg.Text = 'Daily briefing'; $dlg.StartPosition = 'CenterScreen'; $dlg.TopMost = $true
+    $dlg.Font = $form.Font; $dlg.Size = New-Object System.Drawing.Size(980, 520)
+    $dlg.MinimumSize = New-Object System.Drawing.Size(600, 300); $dlg.ShowInTaskbar = $true
+    $dlg.BackColor = [System.Drawing.SystemColors]::Window
+
+    $head = New-Object System.Windows.Forms.Label
+    $head.Dock = 'Top'; $head.Height = 40; $head.Padding = '12,12,12,0'
+    $head.Font = New-Object System.Drawing.Font('Segoe UI', 13, [System.Drawing.FontStyle]::Bold)
+    $head.Text = (Get-Date).ToString('dddd, MMMM d')
+    $sub = New-Object System.Windows.Forms.Label
+    $sub.Dock = 'Top'; $sub.Height = 30; $sub.Padding = '14,4,12,0'
+    $sub.ForeColor = [System.Drawing.Color]::FromArgb(90, 90, 90)
+    $sub.Text = "$crit Critical and $high High priority task(s) open.   Double-click a task to open it."
+
+    $cols = @(@{ Name = 'Task'; Width = 0 }, @{ Name = 'Priority'; Width = 75 }, @{ Name = 'Due'; Width = 110 },
+              @{ Name = 'Status'; Width = 90 }, @{ Name = 'Section'; Width = 150 }, @{ Name = 'Project'; Width = 120 },
+              @{ Name = 'Details'; Width = 230 })
+    $lv = New-Object System.Windows.Forms.ListView
+    $lv.Dock = 'Fill'; $lv.View = 'Details'; $lv.FullRowSelect = $true; $lv.HeaderStyle = 'Nonclickable'
+    $lv.SmallImageList = $rowImages; $lv.ShowGroups = $true; $lv.ShowItemToolTips = $true; $lv.BorderStyle = 'None'
+    foreach ($c in $cols) { [void]$lv.Columns.Add($c.Name, 100) }
+    $gCrit = New-Object System.Windows.Forms.ListViewGroup("Critical ($crit)")
+    $gHigh = New-Object System.Windows.Forms.ListViewGroup("High ($high)")
+    [void]$lv.Groups.Add($gCrit); [void]$lv.Groups.Add($gHigh)
+
+    foreach ($t in $tasks) {
+        $proj   = Get-Project $t.ProjectId
+        $status = if (Test-Snoozed $t) { 'Snoozed' } else { Get-TaskStatus $t }
+        $due    = if ($t.Due) { ([datetime]$t.Due).ToString('ddd M/d/yyyy') } else { '' }
+        $item = New-Object System.Windows.Forms.ListViewItem([string]$t.Title)
+        foreach ($v in @($t.Priority, $due, $status, $t.Section, $(if ($proj) { $proj.Name } else { '' }), (Get-InlineDetails $t))) {
+            [void]$item.SubItems.Add([string]$v)
+        }
+        $item.Tag = $t; $item.ToolTipText = Get-NotePreview $t; $item.Font = $boldFont
+        if ($t.Priority -eq 'Critical') { $item.Group = $gCrit } else { $item.Group = $gHigh }
+        $item.BackColor = Get-PriorityBack $t
+        if ($status -eq 'Overdue') { $item.ForeColor = [System.Drawing.Color]::Firebrick }
+        elseif ($status -eq 'Due today') { $item.ForeColor = [System.Drawing.Color]::DarkOrange }
+        if ($t.Priority -eq 'Critical') { $item.ForeColor = [System.Drawing.Color]::Black }
+        [void]$lv.Items.Add($item)
+    }
+    $lv.Add_Resize({ Set-ColumnWidths $this $cols ($this.ClientSize.Width) })
+
+    $bottomBar = New-Object System.Windows.Forms.FlowLayoutPanel
+    $bottomBar.Dock = 'Bottom'; $bottomBar.Height = 46; $bottomBar.FlowDirection = 'RightToLeft'; $bottomBar.Padding = '8,8,8,0'
+    $okBtn = New-Object System.Windows.Forms.Button
+    $okBtn.Text = 'OK'; $okBtn.Width = 90; $okBtn.DialogResult = 'OK'
+    $openBtn = New-Object System.Windows.Forms.Button
+    $openBtn.Text = 'Open task'; $openBtn.Width = 100
+    $bottomBar.Controls.AddRange(@($okBtn, $openBtn))
+
+    $script:BriefingPick = $null
+    $pick = { if ($lv.SelectedItems.Count) { $script:BriefingPick = $lv.SelectedItems[0].Tag; $dlg.Close() } }
+    $lv.Add_DoubleClick($pick)
+    $openBtn.Add_Click($pick)
+
+    $dlg.Controls.Add($lv)
+    $dlg.Controls.Add($sub)
+    $dlg.Controls.Add($head)
+    $dlg.Controls.Add($bottomBar)
+    $dlg.AcceptButton = $okBtn; $dlg.CancelButton = $okBtn
+    $dlg.Add_Shown({ Set-ColumnWidths $lv $cols ($lv.ClientSize.Width); $dlg.Activate() })
+
+    [void]$dlg.ShowDialog()
+    $dlg.Dispose()
+    if ($script:BriefingPick) { Open-Task $script:BriefingPick }
+}
+
+# Called every 30 seconds: show the briefing once a day, at or after the chosen time
+function Test-DailyBriefing {
+    if (-not $script:Settings.BriefingEnabled) { return }
+    $now = Get-Date
+    $todayText = $now.ToString('yyyy-MM-dd')
+    if ((ConvertTo-DateText $script:Settings.LastBriefing) -eq $todayText) { return }
+    if ($now -lt $now.Date.Add((Get-BriefingTime))) { return }
+    $script:Settings.LastBriefing = $todayText
+    Save-Data
+    Show-Briefing
+}
+
+# Settings tab controls
+$script:LoadingSettings = $false
+function Load-SettingsUi {
+    $script:LoadingSettings = $true
+    $chkBrief.Checked  = [bool]$script:Settings.BriefingEnabled
+    $briefTime.Value   = (Get-Date).Date.Add((Get-BriefingTime))
+    $briefTime.Enabled = $chkBrief.Checked
+    $dblBox.SelectedItem = [string]$script:Settings.DoubleClick
+    $snzTime.Value = (Get-Date).Date.Add((Get-SnoozeMorning))
+    if ($dblBox.SelectedIndex -lt 0) { $dblBox.SelectedIndex = 0 }
+    $script:LoadingSettings = $false
+}
+
+$snzTime.Add_ValueChanged({
+    if ($script:LoadingSettings) { return }
+    $script:Settings.SnoozeTime = $snzTime.Value.ToString('HH:mm')
+    Save-Data
+    Update-SnoozeMenus                                                 # menus show the new time
+})
+
+$dblBox.Add_SelectedIndexChanged({
+    if ($script:LoadingSettings) { return }
+    $script:Settings.DoubleClick = [string]$dblBox.SelectedItem
+    Save-Data
+})
+
+# What a double-click does, from Settings (default: Rename)
+function Invoke-DoubleClick([switch]$Question) {
+    $choice = [string]$script:Settings.DoubleClick
+    if ($Question) {
+        switch ($choice) {
+            'Mark done / undone' { Toggle-Answered }
+            'Edit details'       { Update-QuestionDetails; if ($detNotes.Enabled) { $detNotes.Focus(); $detNotes.SelectionStart = $detNotes.TextLength } }
+            default              { Edit-QuestionText }
+        }
+        return
+    }
+    switch ($choice) {
+        'Mark done / undone' { Toggle-Done }
+        'Edit details'       { Update-DetailsFromSelection; if ($detNotes.Enabled) { $detNotes.Focus(); $detNotes.SelectionStart = $detNotes.TextLength } }
+        default              { Edit-Selected }
+    }
+}
+
+$chkBrief.Add_CheckedChanged({
+    $briefTime.Enabled = $chkBrief.Checked
+    if ($script:LoadingSettings) { return }
+    $script:Settings.BriefingEnabled = $chkBrief.Checked
+    Save-Data
+})
+$briefTime.Add_ValueChanged({
+    if ($script:LoadingSettings) { return }
+    $script:Settings.BriefingTime = $briefTime.Value.ToString('HH:mm')
+    # Moved to a later time today? Then today's briefing can still happen at the new time.
+    if ((Get-Date) -lt (Get-Date).Date.Add((Get-BriefingTime))) { $script:Settings.LastBriefing = $null }
+    Save-Data
+})
+$briefNowBtn.Add_Click({ Show-Briefing -Manual })
+
+# =====================================================================
+#  New week: offer to bring unfinished work over from the most recent week
+# =====================================================================
+$script:InWeekPrompt = $false
+$script:LastSeenWeek = $null
+
+# Projects still in progress at the end of a week (not marked Completed, and not all of their tasks done)
+function Get-OpenProjects($w) {
+    @($w.Projects | Where-Object {
+        $p = $_
+        if ($p.Status -eq 'Completed') { return $false }
+        $pt = @($w.Tasks | Where-Object { $_.ProjectId -eq $p.Id })
+        -not ($pt.Count -and -not @($pt | Where-Object { -not $_.Done }).Count)
+    })
+}
+
+function Show-NewWeekPrompt([string]$cur, [string]$prev, $tasks, $projects, $questions = @()) {
+    $active  = @($tasks | Where-Object { -not (Test-Snoozed $_) }).Count
+    $snoozed = @($tasks | Where-Object { Test-Snoozed $_ }).Count
+    $weeksAgo = [int](([datetime]$cur - [datetime]$prev).TotalDays / 7)
+
+    $dlg = New-Object System.Windows.Forms.Form
+    $dlg.Text = 'New week'; $dlg.FormBorderStyle = 'FixedDialog'; $dlg.StartPosition = 'CenterScreen'; $dlg.TopMost = $true
+    $dlg.MinimizeBox = $false; $dlg.MaximizeBox = $false; $dlg.ShowInTaskbar = $true
+    $dlg.Font = $form.Font; $dlg.BackColor = [System.Drawing.Color]::White
+    $dlg.ClientSize = New-Object System.Drawing.Size(460, 314)
+
+    $head = New-Object System.Windows.Forms.Label
+    $head.Location = New-Object System.Drawing.Point(20, 18); $head.Size = New-Object System.Drawing.Size(420, 28)
+    $head.Font = New-Object System.Drawing.Font('Segoe UI', 12, [System.Drawing.FontStyle]::Bold)
+    $head.Text = "It's a new week: " + (Format-WeekRange $cur)
+
+    $lines = @("Bring your unfinished work over from the week of $(Format-WeekRange $prev)?")
+    if ($weeksAgo -gt 1) { $lines += "(That's your most recent week with tasks, $weeksAgo weeks ago.)" }
+    $lines += ''
+    if ($active)          { $lines += "    -  $active active task(s)" }
+    if ($snoozed)         { $lines += "    -  $snoozed snoozed task(s)" }
+    if ($projects.Count)  { $lines += "    -  $($projects.Count) project(s)" }
+    if (@($questions).Count) { $lines += "    -  $(@($questions).Count) unanswered question(s)" }
+    $lines += ''
+    $lines += 'Your sections come along either way. Completed tasks stay with the week they were in, and you can still see that week with the arrows in the sidebar.'
+    $body = New-Object System.Windows.Forms.Label
+    $body.Location = New-Object System.Drawing.Point(20, 54); $body.Size = New-Object System.Drawing.Size(420, 205)
+    $body.ForeColor = [System.Drawing.Color]::FromArgb(60, 70, 85)
+    $body.Text = $lines -join "`n"
+
+    $yes = New-Object System.Windows.Forms.Button
+    $yes.Text = 'Yes, bring them over'; $yes.Width = 170; $yes.DialogResult = 'Yes'
+    $no = New-Object System.Windows.Forms.Button
+    $no.Text = 'No, start fresh'; $no.Width = 130; $no.DialogResult = 'No'
+    Set-FlatButton $yes -Primary; Set-FlatButton $no
+    $yes.Location = New-Object System.Drawing.Point(20, 270); $no.Location = New-Object System.Drawing.Point(198, 270)
+    $dlg.Controls.AddRange(@($head, $body, $yes, $no))
+    $dlg.AcceptButton = $yes                                           # Yes is the default (Enter)
+    $dlg.Add_Shown({ $yes.Focus(); $dlg.Activate() })
+
+    $answer = $dlg.ShowDialog()
+    $dlg.Dispose()
+    [string]$answer -ne 'No'                                            # closing the window counts as yes
+}
+
+function Test-NewWeek {
+    if ($script:InWeekPrompt) { return }
+    $cur = Get-ThisWeekKey
+    if ([string]$script:Settings.LastWeekPrompt -eq $cur) { return }  # already asked this week
+    if ($script:Weeks.ContainsKey($cur) -and (Test-WeekHasData $script:Weeks[$cur])) {
+        $script:Settings.LastWeekPrompt = $cur; Save-Data; return
+    }
+    $prev = Get-NearestWeekKey $cur -BeforeOnly
+    $w = Ensure-Week $cur                                              # gets the sections of the most recent week
+    $script:Settings.LastWeekPrompt = $cur
+    if (-not $prev) { Save-Data; return }
+
+    $pw = $script:Weeks[$prev]
+    $tasks    = @($pw.Tasks | Where-Object { -not $_.Done })            # active + snoozed
+    $projects = @(Get-OpenProjects $pw)
+    $questions = @($pw.Questions | Where-Object { -not $_.Answered })
+    if (-not $tasks.Count -and -not $projects.Count -and -not $questions.Count) { Save-Data; return }
+
+    $script:InWeekPrompt = $true
+    try {
+        if ($form.WindowState -eq 'Minimized') { Show-Notice 'New week' 'Do you want to bring last week''s unfinished tasks over?' }
+        $yes = Show-NewWeekPrompt $cur $prev $tasks $projects $questions
+    } finally { $script:InWeekPrompt = $false }
+
+    if ($yes) {
+        foreach ($p in $projects) {
+            if (-not @($w.Projects | Where-Object { $_.Id -eq $p.Id }).Count) { [void]$w.Projects.Add((Copy-Record $p)) }
+        }
+        foreach ($t in $tasks) {
+            if (@($w.Tasks | Where-Object { $_.Id -eq $t.Id }).Count) { continue }
+            $copy = Copy-Record $t
+            if ($w.Sections -notcontains $copy.Section) { [void]$w.Sections.Add([string]$copy.Section) }
+            [void]$w.Tasks.Add($copy)
+        }
+        foreach ($q in $questions) {
+            if (-not @($w.Questions | Where-Object { $_.Id -eq $q.Id }).Count) { [void]$w.Questions.Add((Copy-Record $q)) }
+        }
+    }
+    Save-Data
+    Request-Refresh
+}
+
+# Called every 30 seconds: notices when Sunday arrives while the app is open
+function Test-WeekRollover {
+    $cur = Get-ThisWeekKey
+    if ($script:LastSeenWeek -eq $cur) { return }
+    $wasViewingThisWeek = (-not $script:LastSeenWeek) -or ($script:ViewWeek -eq $script:LastSeenWeek)
+    $script:LastSeenWeek = $cur
+    Test-NewWeek
+    if ($wasViewingThisWeek) {
+        if ($script:ViewWeek -eq $cur) {                               # same week objects: just refresh what's shown
+            Use-Week $cur; Refresh-SectionCombo; Refresh-ProjectCombo; Update-WeekNav; Request-Refresh
+        } else {
+            Set-ViewWeek $cur
+        }
+    }
+}
+
+# =====================================================================
+#  Questions
+# =====================================================================
+function Get-SelectedQuestions { @(foreach ($i in $questionList.SelectedItems) { if ($i.Tag) { $i.Tag } }) }
+
+function Refresh-Questions {
+    $keep = @(Get-SelectedQuestions | ForEach-Object { $_.Id })
+    if ($script:SelectQuestionId) { $keep = @($script:SelectQuestionId); $script:SelectQuestionId = $null }
+    $questionList.BeginUpdate()
+    $questionList.Items.Clear()
+    $shown = @($script:Questions | Where-Object {
+        (Test-Match $_) -and ($qShowAnswered.Checked -or -not $_.Answered) -and -not (Test-FinishedBeforeView $_ 'Answered' 'AnsweredDate')
+    })
+    $open     = @($shown | Where-Object { -not $_.Answered } | Sort-Object { [string]$_.Created }, { [string]$_.Title })
+    $answered = @($shown | Where-Object { $_.Answered } | Sort-Object { [string]$_.AnsweredDate } -Descending)
+    foreach ($q in $open + $answered) {
+        if (-not $q) { continue }
+        $item = New-Object System.Windows.Forms.ListViewItem([string]$q.Title)
+        $asked = if ($q.Created) { ([datetime]$q.Created).ToString('ddd M/d') } else { '' }
+        $done  = if ($q.AnsweredDate) { ([datetime]$q.AnsweredDate).ToString('ddd M/d') } else { '' }
+        foreach ($v in @([string]$q.Ask, $(if ($q.Answered) { 'Answered' } else { 'Open' }), $asked, $done)) { [void]$item.SubItems.Add([string]$v) }
+        $item.Tag = $q; $item.ToolTipText = Get-NotePreview $q
+        if ($q.Answered) { $item.ForeColor = [System.Drawing.Color]::DimGray } else { $item.Font = $boldFont }
+        [void]$questionList.Items.Add($item)
+        if ($keep -contains $q.Id) { $item.Selected = $true; $item.Focused = $true }
+    }
+    if (-not $questionList.Items.Count) {
+        $empty = New-Object System.Windows.Forms.ListViewItem('  No questions yet. Type one above and press Enter.')
+        $empty.ForeColor = [System.Drawing.SystemColors]::GrayText
+        [void]$questionList.Items.Add($empty)
+    }
+    $questionList.EndUpdate()
+    if ($questionList.SelectedItems.Count) { $questionList.SelectedItems[0].EnsureVisible() }
+    Set-ColumnWidths $questionList $QuestionCols ($questionList.ClientSize.Width)
+}
+
+function Add-Question {
+    $text = $qText.Text.Trim()
+    if (-not $text) { $qText.Focus(); return }
+    $same = @($script:Questions | Where-Object { -not $_.Answered -and ([string]$_.Title).Trim() -ieq $text })
+    if ($same.Count) {
+        $who = if ($same[0].Ask) { " (to ask $($same[0].Ask))" } else { '' }
+        $msg = "You already have this question open$who, asked $(([datetime]$same[0].Created).ToString('ddd M/d')).`n`nAdd it again anyway?"
+        if ([System.Windows.Forms.MessageBox]::Show($msg, 'Question already open', 'YesNo', 'Information') -ne 'Yes') {
+            $script:SelectQuestionId = $same[0].Id; Request-Refresh; return
+        }
+    }
+    $q = [pscustomobject]@{
+        Id = [guid]::NewGuid().ToString(); Kind = 'Question'; Title = $text; Ask = $qAsk.Text.Trim()
+        Notes = ''; Answered = $false; AnsweredDate = $null; Created = (Get-Date).ToString('yyyy-MM-dd')
+    }
+    [void]$script:Questions.Add($q)
+    $script:SelectQuestionId = $q.Id
+    Save-Data
+    $qText.Clear(); $qText.Focus()                                     # keep "Who to ask" for the next one
+    Request-Refresh
+}
+
+function Toggle-Answered {
+    $sel = @(Get-SelectedQuestions)
+    if (-not $sel.Count) { $statusLabel.Text = 'Select a question first.'; return }
+    foreach ($q in $sel) {
+        $q.Answered = -not [bool]$q.Answered
+        $q.AnsweredDate = if ($q.Answered) { (Get-Date).ToString('yyyy-MM-dd') } else { $null }
+        Sync-LaterCopies $q 'Questions' @('Answered', 'AnsweredDate')
+    }
+    Save-Data; Request-Refresh
+}
+
+function Remove-Questions {
+    $sel = @(Get-SelectedQuestions)
+    if (-not $sel.Count) { $statusLabel.Text = 'Select a question first.'; return }
+    if ([System.Windows.Forms.MessageBox]::Show("Delete $($sel.Count) question(s) and their answers?", 'Confirm', 'YesNo', 'Question') -ne 'Yes') { return }
+    foreach ($w in @($script:Weeks.Values)) {
+        for ($i = $w.Questions.Count - 1; $i -ge 0; $i--) {
+            foreach ($q in $sel) { if ([object]::ReferenceEquals($w.Questions[$i], $q)) { $w.Questions.RemoveAt($i); break } }
+        }
+    }
+    Save-Data; Request-Refresh
+}
+
+function Edit-QuestionText {
+    $sel = @(Get-SelectedQuestions); if (-not $sel.Count) { return }
+    $q = $sel[0]
+    $new = [Microsoft.VisualBasic.Interaction]::InputBox('Question:', 'Edit question', [string]$q.Title)
+    if ($new -and $new.Trim()) { $q.Title = $new.Trim(); Save-Data; Request-Refresh }
+}
+
+function Edit-QuestionAsk {
+    $sel = @(Get-SelectedQuestions); if (-not $sel.Count) { return }
+    $new = [Microsoft.VisualBasic.Interaction]::InputBox('Who to ask (leave empty for no one):', 'Who to ask', [string]$sel[0].Ask)
+    foreach ($q in $sel) { $q.Ask = $new.Trim() }
+    Save-Data; Request-Refresh
+}
+
+# Show the selected question (and its answer box) in the pane on the right
+function Update-QuestionDetails {
+    $sel = @(Get-SelectedQuestions)
+    if ($sel.Count -eq 1) {
+        if (-not [object]::ReferenceEquals($script:DetailsTask, $sel[0])) { Show-Details $sel[0] }
+    } elseif ($sel.Count -gt 1) {
+        Show-Details $null "$($sel.Count) questions selected" 'Select a single question to see and write its answer.'
+    }
+}
+
+# Right-click menu for questions
+$qMenu = New-Object System.Windows.Forms.ContextMenuStrip
+$qMiToggle = New-MenuItem 'Mark answered' { Toggle-Answered }
+$qMenu.Items.AddRange(@(
+    $qMiToggle,
+    (New-MenuItem 'Write answer' { Update-QuestionDetails; if ($detNotes.Enabled) { $detNotes.Focus(); $detNotes.SelectionStart = $detNotes.TextLength } }),
+    (New-Object System.Windows.Forms.ToolStripSeparator),
+    (New-MenuItem 'Edit question...' { Edit-QuestionText }),
+    (New-MenuItem 'Who to ask...' { Edit-QuestionAsk }),
+    (New-Object System.Windows.Forms.ToolStripSeparator),
+    (New-MenuItem 'Delete' { Remove-Questions })
+))
+$qMenu.Add_Opening({
+    $sel = @(Get-SelectedQuestions)
+    if (-not $sel.Count) { $_.Cancel = $true; return }
+    $qMiToggle.Text = if (@($sel | Where-Object { -not $_.Answered }).Count) { 'Mark answered' } else { 'Mark as open again' }
+})
+
+$questionList.ContextMenuStrip = $qMenu
+# Selecting a question in the report shows it (and its answer) on the right too
+$reportList.Add_SelectedIndexChanged({
+    if ($reportList.SelectedItems.Count -eq 1 -and $reportList.SelectedItems[0].Tag -and $reportList.SelectedItems[0].Tag.Kind -eq 'Question') {
+        $q = $reportList.SelectedItems[0].Tag
+        if (-not [object]::ReferenceEquals($script:DetailsTask, $q)) { Show-Details $q }
+    }
+})
+Enable-DetailsDraw $questionList                                       # grey answer preview after each question
+$questionList.Add_SelectedIndexChanged({ Update-QuestionDetails })
+$questionList.Add_DoubleClick({ Invoke-DoubleClick -Question })
+$questionList.Add_Resize({ Set-ColumnWidths $questionList $QuestionCols ($questionList.ClientSize.Width) })
+$questionList.Add_KeyDown({
+    $e = $_
+    switch ($e.KeyCode) {
+        'Space'  { $e.Handled = $true; $e.SuppressKeyPress = $true; Toggle-Answered }
+        'Delete' { $e.Handled = $true; Remove-Questions }
+        'F2'     { $e.Handled = $true; Edit-QuestionText }
+    }
+})
+$qAddBtn.Add_Click({ Add-Question })
+$qShowAnswered.Add_CheckedChanged({ Request-Refresh })
+# Enter in the question boxes adds the question (instead of a task)
+foreach ($box in @($qText, $qAsk)) {
+    $box.Add_Enter({ $form.AcceptButton = $qAddBtn })
+    $box.Add_Leave({ $form.AcceptButton = $addBtn })
+}
+$script:SelectQuestionId = $null
+
+# =====================================================================
+#  On Leave
+# =====================================================================
+function Get-LeaveDays($leave) {                                      # All day = 1, AM or PM = 0.5
+    $n = 0.0
+    foreach ($e in @($leave.Values)) { if ($e.Part -eq 'All day') { $n += 1 } elseif ($e.Part -in 'AM', 'PM') { $n += 0.5 } }
+    $n
+}
+
+function Format-LeaveDays([double]$n, [switch]$Short) {
+    $num = if ($n -eq [math]::Floor($n)) { [string][int]$n } else { $n.ToString('0.#') }
+    if ($Short) { $num } elseif ($n -eq 1) { '1 day' } else { "$num days" }
+}
+
+function Get-LeaveDateKey([int]$offset) { ([datetime]$script:ViewWeek).AddDays($offset).ToString('yyyy-MM-dd') }
+
+function Get-LeaveEntry([int]$offset, [switch]$Create) {
+    $k = Get-LeaveDateKey $offset
+    if (-not $script:Leave.ContainsKey($k)) {
+        if (-not $Create) { return $null }
+        $script:Leave[$k] = @{ Part = ''; Note = '' }
+    }
+    $script:Leave[$k]
+}
+
+function Set-LeaveDay([int]$offset, [string]$part) {
+    $e = Get-LeaveEntry $offset -Create
+    $e.Part = if ($part -eq 'Working') { '' } else { $part }
+    Save-Data; Update-LeaveTotal; Update-Status
+}
+
+function Set-LeaveNote([int]$offset, [string]$text) {
+    $e = Get-LeaveEntry $offset -Create
+    $e.Note = $text
+    $script:NotesDirty = $true                                         # saved shortly after you stop typing
+    $notesTimer.Stop(); $notesTimer.Start()
+}
+
+function Update-LeaveTotal {
+    $n = Get-LeaveDays $script:Leave
+    $leaveTotal.Text = if ($n) { "On leave this week: $(Format-LeaveDays $n)" } else { 'No leave this week.' }
+}
+
+function Refresh-Leave {
+    if (-not $script:ViewWeek) { return }
+    $script:LoadingLeave = $true
+    $leaveHead.Text = 'On leave: week of ' + (Format-WeekRange $script:ViewWeek)
+    foreach ($r in $script:LeaveRows) {
+        $d = ([datetime]$script:ViewWeek).AddDays($r.Offset)
+        $r.Day.Text = $d.ToString('ddd M/d')
+        $e = Get-LeaveEntry $r.Offset
+        $part = if ($e -and $e.Part) { [string]$e.Part } else { 'Working' }
+        foreach ($p in $LeaveParts) { $r.Radios[$p].Checked = ($p -eq $part) }
+        $r.Note.Text = if ($e) { [string]$e.Note } else { '' }
+    }
+    $script:LoadingLeave = $false
+    Update-LeaveTotal
+}
+
+$leaveAllBtn.Add_Click({
+    $reason = $leaveReason.Text.Trim()
+    for ($i = 1; $i -le 5; $i++) {
+        $e = Get-LeaveEntry $i -Create
+        $e.Part = 'All day'
+        if ($reason -and -not ([string]$e.Note).Trim()) { $e.Note = $reason }
+    }
+    Save-Data; Refresh-Leave; Update-Status
+})
+$leaveClearBtn.Add_Click({
+    if (-not (Get-LeaveDays $script:Leave) -and -not @($script:Leave.Values | Where-Object { $_.Note }).Count) { return }
+    if ([System.Windows.Forms.MessageBox]::Show('Clear all leave (and notes) for this week?', 'Clear week', 'YesNo', 'Question') -ne 'Yes') { return }
+    for ($i = 1; $i -le 5; $i++) { $script:Leave.Remove((Get-LeaveDateKey $i)) }
+    Save-Data; Refresh-Leave; Update-Status
+})
+
+# Leave days in a report period, from every week
+function Get-LeaveForRange($r) {
+    $out = @()
+    foreach ($k in @($script:Weeks.Keys)) {
+        foreach ($dk in @($script:Weeks[$k].Leave.Keys)) {
+            $e = $script:Weeks[$k].Leave[$dk]
+            if ($e.Part -and (Test-InRange $dk $r)) {
+                $out += [pscustomobject]@{ Kind = 'Leave'; Date = [datetime]$dk; Part = [string]$e.Part; Notes = [string]$e.Note; Title = ([datetime]$dk).ToString('ddd M/d') }
+            }
+        }
+    }
+    @($out | Sort-Object Date)
+}
+
+function Refresh-All { Refresh-Main; Refresh-Projects; Refresh-Questions; Refresh-Leave; Refresh-Snoozed; Refresh-Report; Update-Status; Sync-Details }
+
+# =====================================================================
+#  Details pane
+# =====================================================================
+function Set-DetailLabels($t) {
+    if ($t.Kind -eq 'Question') {                                      # a question: its answer goes in the box below
+        $detTitle.Text = [string]$t.Title
+        $bits = @()
+        if ($t.Ask)     { $bits += "Who to ask: $($t.Ask)" }
+        $bits += if ($t.Answered) { 'Answered' + $(if ($t.AnsweredDate) { ': ' + ([datetime]$t.AnsweredDate).ToString('M/d/yyyy') } else { '' }) } else { 'Status: Open' }
+        if ($t.Created) { $bits += 'Asked: ' + ([datetime]$t.Created).ToString('M/d/yyyy') }
+        $detInfo.Text = $bits -join "`n"
+        $detNotesLbl.Text = 'Answer'
+        Layout-Details
+        return
+    }
+    $detNotesLbl.Text = 'Details'
+    $repeatText = if ($t.Repeat) { "Repeats: $($t.Repeat)" } else { $null }
+    $detTitle.Text = [string]$t.Title
+    $bits = @("Section: $($t.Section)", "Priority: $($t.Priority)")
+    $proj = Get-Project $t.ProjectId
+    if ($proj) { $bits += "Project: $($proj.Name)" }
+    if ($t.Due)         { $bits += 'Due: ' + ([datetime]$t.Due).ToString('ddd M/d/yyyy') }
+    if ($repeatText)    { $bits += $repeatText }
+    if ($t.SnoozeUntil) { $bits += 'Snoozed until: ' + ([datetime]$t.SnoozeUntil).ToString('ddd M/d  h:mm tt') }
+    if ($t.Done)        { $bits += 'Completed' + $(if ($t.DoneDate) { ': ' + ([datetime]$t.DoneDate).ToString('M/d/yyyy') } else { '' }) }
+    if ($t.Created)     { $bits += 'Added: ' + ([datetime]$t.Created).ToString('M/d/yyyy') }
+    $detInfo.Text = $bits -join "`n"
+    Layout-Details
+}
+
+function Show-Details($t, [string]$heading = 'No task selected', [string]$message = 'Select a task to see and add its details.') {
+    Save-Notes
+    $script:DetailsTask = $t
+    $script:LoadingDetails = $true
+    $has = [bool]$t
+    foreach ($c in @($detInfo, $detDivider, $detGap, $detNotesLbl, $detNotesHost, $detSavedLbl)) { $c.Visible = $has }
+    $detEmpty.Visible = -not $has
+    if ($has) {
+        Set-DetailLabels $t
+        $detNotes.Enabled = $true
+        $detNotes.Text = [string]$t.Notes
+    } else {
+        $detTitle.Text = $heading
+        $detEmpty.Text = $message
+        $detNotes.Text = ''; $detNotes.Enabled = $false
+    }
+    $script:LoadingDetails = $false
+    Layout-Details
+}
+
+function Update-DetailsFromSelection {
+    $sel = @(Get-SelectedTasks)
+    if ($sel.Count -eq 1) {
+        if (-not $script:DetailsTask -or $script:DetailsTask.Id -ne $sel[0].Id) { Show-Details $sel[0] }
+    } elseif ($sel.Count -gt 1) {
+        Show-Details $null "$($sel.Count) tasks selected" 'Select a single task to see and edit its details.'
+    }
+}
+
+# After a refresh: keep showing the same task (with updated info), or clear it if it was deleted
+function Sync-Details {
+    if (-not $script:DetailsTask) { return }
+    $id = $script:DetailsTask.Id
+    $t = @($script:Tasks | Where-Object { $_.Id -eq $id })[0]
+    if (-not $t) {   # a task from another week (opened from Projects or Reports), or a question, is still fine to show
+        foreach ($w in @($script:Weeks.Values)) {
+            foreach ($x in @($w.Tasks) + @($w.Questions)) { if ([object]::ReferenceEquals($x, $script:DetailsTask)) { $t = $x; break } }
+            if ($t) { break }
+        }
+    }
+    if ($t) { $script:DetailsTask = $t; Set-DetailLabels $t } else { Show-Details $null }
+}
+
+# Save typed notes and update that task's row (title marker and hover preview) without rebuilding the lists
+function Save-Notes {
+    if (-not $script:NotesDirty) { return }
+    $script:NotesDirty = $false
+    $notesTimer.Stop()
+    Save-Data
+    $t = $script:DetailsTask
+    if (-not $t) { return }
+    foreach ($l in @($script:MainLists) + @($snoozeList, $projTaskList, $reportList, $questionList)) {
+        foreach ($it in $l.Items) {
+            if ($it.Tag.Id -eq $t.Id) { $it.Text = Get-RowTitle $t; $it.ToolTipText = Get-NotePreview $t; $l.Invalidate($it.Bounds) }
+        }
+    }
+}
+
+$detNotes.Add_TextChanged({
+    if ($script:LoadingDetails -or -not $script:DetailsTask) { return }
+    $wasEmpty = -not ([string]$script:DetailsTask.Notes).Trim()
+    $script:DetailsTask.Notes = $detNotes.Text
+    # A question gets marked answered as soon as you start writing its answer
+    # (you can still mark it open again afterwards; it won't flip back while you keep typing)
+    $q = $script:DetailsTask
+    if ($q.Kind -eq 'Question' -and -not $q.Answered -and $wasEmpty -and $detNotes.Text.Trim()) {
+        $q.Answered = $true
+        $q.AnsweredDate = (Get-Date).ToString('yyyy-MM-dd')
+        Sync-LaterCopies $q 'Questions' @('Answered', 'AnsweredDate')
+        Save-Data; Request-Refresh
+        $statusLabel.Text = 'Marked as answered. Right-click the question to mark it open again.'
+    }
+    $script:NotesDirty = $true
+    $notesTimer.Stop(); $notesTimer.Start()
+})
+$detNotes.Add_Leave({ Save-Notes })
+
+# =====================================================================
+#  Events
+# =====================================================================
+# ---------------------------------------------------------------------
+#  Duplicate check: if an open task already has this name, say where it is
+#  and let the person add it anyway, jump to the existing one, or cancel.
+# ---------------------------------------------------------------------
+function Confirm-NewTask([string]$title) {
+    $existing = @($script:Tasks | Where-Object { -not $_.Done -and ([string]$_.Title).Trim() -ieq $title })
+    if (-not $existing.Count) { return $true }
+    $t = $existing[0]
+
+    $facts = @("Section: $($t.Section)", "Priority: $($t.Priority)")
+    if ($t.Due) { $facts += 'Due: ' + ([datetime]$t.Due).ToString('ddd M/d/yyyy') }
+    $proj = Get-Project $t.ProjectId
+    if ($proj) { $facts += "Project: $($proj.Name)" }
+    if (Test-Snoozed $t) { $facts += 'Snoozed until ' + ([datetime]$t.SnoozeUntil).ToString('ddd M/d h:mm tt') }
+    if ($t.Created) { $facts += 'Added: ' + ([datetime]$t.Created).ToString('M/d/yyyy') }
+    $more = if ($existing.Count -gt 1) { "`n(You have $($existing.Count) open tasks with this name. This is the first one.)" } else { '' }
+
+    $dlg = New-Object System.Windows.Forms.Form
+    $dlg.Text = 'This task already exists'; $dlg.FormBorderStyle = 'FixedDialog'; $dlg.StartPosition = 'CenterParent'
+    $dlg.MinimizeBox = $false; $dlg.MaximizeBox = $false; $dlg.ShowInTaskbar = $false
+    $dlg.Font = $form.Font; $dlg.BackColor = [System.Drawing.Color]::White
+    $dlg.ClientSize = New-Object System.Drawing.Size(440, 250)
+
+    $head = New-Object System.Windows.Forms.Label
+    $head.Location = New-Object System.Drawing.Point(18, 16); $head.Size = New-Object System.Drawing.Size(404, 46)
+    $head.Font = New-Object System.Drawing.Font('Segoe UI', 11, [System.Drawing.FontStyle]::Bold)
+    $head.Text = "You already have an open task called `"$($t.Title)`"."
+    $body = New-Object System.Windows.Forms.Label
+    $body.Location = New-Object System.Drawing.Point(18, 64); $body.Size = New-Object System.Drawing.Size(404, 120)
+    $body.ForeColor = [System.Drawing.Color]::FromArgb(70, 80, 95)
+    $body.Text = ($facts -join "`n") + $more + "`n`nDo you want to add another task with the same name?"
+
+    $addAnyway = New-Object System.Windows.Forms.Button
+    $addAnyway.Text = 'Add anyway'; $addAnyway.Width = 100; $addAnyway.DialogResult = 'Yes'
+    $showIt = New-Object System.Windows.Forms.Button
+    $showIt.Text = 'Show existing task'; $showIt.Width = 140; $showIt.DialogResult = 'No'
+    $cancel = New-Object System.Windows.Forms.Button
+    $cancel.Text = 'Cancel'; $cancel.Width = 90; $cancel.DialogResult = 'Cancel'
+    Set-FlatButton $showIt -Primary; Set-FlatButton $addAnyway; Set-FlatButton $cancel
+    $showIt.Location    = New-Object System.Drawing.Point(18, 204)
+    $addAnyway.Location = New-Object System.Drawing.Point(226, 204)
+    $cancel.Location    = New-Object System.Drawing.Point(332, 204)
+
+    $dlg.Controls.AddRange(@($head, $body, $showIt, $addAnyway, $cancel))
+    $dlg.AcceptButton = $showIt; $dlg.CancelButton = $cancel
+    $answer = $dlg.ShowDialog($form)
+    $dlg.Dispose()
+
+    switch ([string]$answer) {
+        'Yes' { return $true }
+        'No'  { Open-Task $t; $titleBox.Clear(); return $false }
+        default { $titleBox.Focus(); $titleBox.SelectAll(); return $false }
+    }
+}
+
+$addBtn.Add_Click({
+    $title = $titleBox.Text.Trim()
+    if (-not $title) { $titleBox.Focus(); return }
+    if (-not (Confirm-NewTask $title)) { return }
+    $section = if ($sectionBox.SelectedItem) { [string]$sectionBox.SelectedItem } else { [string]$script:Sections[0] }
+    $due = if ($duePicker.Checked) { $duePicker.Value.ToString('yyyy-MM-dd') } else { $null }
+    [void]$script:Tasks.Add([pscustomobject]@{
+        Id          = [guid]::NewGuid().ToString()
+        Title       = $title
+        Section     = $section
+        Priority    = [string]$prio.SelectedItem
+        Due         = $due
+        Done        = $false
+        DoneDate    = $null
+        SnoozeUntil = $null
+        Notes       = ''
+        ProjectId   = $(if ($projectBox.SelectedIndex -gt 0) { $script:ProjectComboIds[$projectBox.SelectedIndex] } else { $null })
+        Repeat      = $(if ($repeatBox.SelectedIndex -gt 0) { [string]$repeatBox.SelectedItem } else { $null })
+        NextId      = $null
+        Created     = (Get-Date).ToString('yyyy-MM-dd')
+    })
+    Expand-SectionPath $section                                                         # show where it went
+    Save-Data
+    $titleBox.Clear(); $duePicker.Checked = $false; $prio.SelectedItem = 'Normal'; $repeatBox.SelectedIndex = 0
+    if ($tabs.SelectedTab -eq $snoozeTab) { $tabs.SelectedTab = $mainTab }   # stay on Projects if adding from there
+    Request-Refresh
+    $titleBox.Focus()
+})
+
+$addSectionBtn.Add_Click({ Show-SectionManager })
+$doneBtn.Add_Click({ if ($tabs.SelectedTab -eq $questionTab) { Toggle-Answered } else { Toggle-Done } })
+$snoozeBtn.Add_Click({ $snoozeMenu.Show($snoozeBtn, 0, $snoozeBtn.Height) })
+$unsnoozeBtn.Add_Click({ Unsnooze-Selected })
+$delBtn.Add_Click({ if ($tabs.SelectedTab -eq $questionTab) { Remove-Questions } else { Remove-Selected } })
+$showDone.Add_CheckedChanged({ Request-Refresh })
+$showSnoozed.Add_CheckedChanged({ Request-Refresh })
+$search.Add_TextChanged({ Request-Refresh })
+$groupBox.Add_SelectedIndexChanged({
+    if ($script:GroupBy -ne [string]$groupBox.SelectedItem) {
+        $script:GroupBy = [string]$groupBox.SelectedItem
+        Save-Data; Request-Refresh
+    }
+})
+
+Connect-ListEvents $snoozeList
+Connect-ListEvents $projTaskList
+Connect-ListEvents $reportList
+foreach ($lv in @($snoozeList, $projTaskList, $reportList)) { Enable-DetailsDraw $lv }
+$periodBox.Add_SelectedIndexChanged({ Refresh-Report })
+$onlyDone.Add_CheckedChanged({ Refresh-Report })
+$reportGroupBox.Add_SelectedIndexChanged({ Refresh-Report })
+$reportDetailsBox.Add_SelectedIndexChanged({ Refresh-Report })
+# Re-wrap full details shortly after the report is resized
+$reportWrapTimer = New-Object System.Windows.Forms.Timer
+$reportWrapTimer.Interval = 300
+$reportWrapTimer.Add_Tick({ $reportWrapTimer.Stop(); Refresh-Report })
+$reportList.Add_Resize({ if ((Get-ReportDetailsMode) -eq 'Full') { $reportWrapTimer.Stop(); $reportWrapTimer.Start() } })
+$copyReportBtn.Add_Click({ Copy-Report })
+$exportReportBtn.Add_Click({ Export-Report })
+$reportList.Add_Resize({ Set-ColumnWidths $reportList $ReportCols ($reportList.ClientSize.Width) })
+$projList.Add_SelectedIndexChanged({ Refresh-ProjectTasks })
+$projList.Add_DoubleClick({ Edit-Project })
+$projList.Add_KeyDown({ if ($_.KeyCode -eq 'Delete') { Remove-Project } elseif ($_.KeyCode -eq 'F2') { Edit-Project } })
+$projList.Add_Resize({ Resize-Projects })
+$projTaskList.Add_Resize({ Resize-Projects })
+$newProjBtn.Add_Click({ New-Project })
+$editProjBtn.Add_Click({ Edit-Project })
+$delProjBtn.Add_Click({ Remove-Project })
+$addToProjBtn.Add_Click({ Add-TaskToSelectedProject })
+$showDoneProj.Add_CheckedChanged({ Request-Refresh })
+$snoozeList.Add_Resize({ Resize-Snoozed })
+$mainFlow.Add_Resize({ Resize-Main })
+Connect-WheelScroll $colHeader
+
+$wakeTimer = New-Object System.Windows.Forms.Timer
+$wakeTimer.Interval = 30000
+$wakeTimer.Add_Tick({ Test-WeekRollover; Wake-Snoozed; Test-DailyBriefing })
+
+# Another copy was started: come to the front instead
+$showTimer = New-Object System.Windows.Forms.Timer
+$showTimer.Interval = 400
+$showTimer.Add_Tick({
+    if ($script:ShowSignal.WaitOne(0)) {
+        if ($form.WindowState -eq 'Minimized') { $form.WindowState = 'Normal' }
+        $form.Show(); $form.TopMost = $true; $form.Activate(); $form.TopMost = $false
+        Show-Notice 'Task Manager' 'Task Manager is already open.'
+    }
+})
+$showTimer.Start()
+
+$script:ProjSplitSet = $false
+$tabs.Add_SelectedIndexChanged({
+    if ($tabs.SelectedTab -eq $projTab -and -not $script:ProjSplitSet) {
+        try { $projSplit.SplitterDistance = [int]($projSplit.Height * 0.42); $script:ProjSplitSet = $true } catch { }
+    }
+    if ($tabs.SelectedTab -eq $reportTab) { Refresh-Report }       # keep "today" current if the app was left open
+    if ($tabs.SelectedTab -eq $questionTab) { Update-QuestionDetails }
+    Update-DetailsFromSelection
+})
+
+$form.Add_Shown({
+    try {
+        $split.Panel1MinSize = 450; $split.Panel2MinSize = 260
+        $split.SplitterDistance = [Math]::Max(450, $split.Width - 340)
+    } catch { }
+    Fit-Tabs; Update-Nav
+    try { $projSplit.SplitterDistance = [int]($projSplit.Height * 0.42) } catch { }
+    Show-Details $null
+    Refresh-All
+    Test-NewWeek                                                       # new week? offer to bring last week's work over
+    $titleBox.Focus()
+    Wake-Snoozed
+    $overdue = @(Get-CurrentWeekTasks | Where-Object { -not (Test-Snoozed $_) -and (Get-TaskStatus $_) -eq 'Overdue' }).Count
+    if ($overdue -gt 0) { Show-Notice 'Heads up' "You have $overdue overdue task(s)." }
+    $wakeTimer.Start()
+    if ($script:Settings.BriefingEnabled) {
+        # Starting after today's briefing time counts as today's briefing, so it isn't shown twice
+        if ((Get-Date) -ge (Get-Date).Date.Add((Get-BriefingTime))) {
+            $script:Settings.LastBriefing = (Get-Date).ToString('yyyy-MM-dd'); Save-Data
+        }
+        Show-Briefing -Startup
+    }
+})
+
+$form.Add_FormClosing({
+    $wakeTimer.Stop(); $refreshTimer.Stop(); $notesTimer.Stop()
+    Save-Data
+    $tray.Visible = $false
+})
+
+# =====================================================================
+#  Go
+# =====================================================================
+Load-Data
+Use-Week (Get-ThisWeekKey)
+$script:LastSeenWeek = Get-ThisWeekKey
+Update-WeekNav
+Refresh-SectionCombo
+Refresh-ProjectCombo
+Load-SettingsUi
+Update-SnoozeMenus                                                     # labels follow the saved snooze time
+$groupBox.SelectedItem = $script:GroupBy
+if (-not $groupBox.SelectedItem) { $groupBox.SelectedIndex = 0; $script:GroupBy = 'Section' }
+try {
+    [void]$form.ShowDialog()
+} finally {
+    $showTimer.Stop()
+    $tray.Dispose()
+    $form.Dispose()
+    try { $script:InstanceMutex.ReleaseMutex() } catch { }
+    $script:InstanceMutex.Dispose(); $script:ShowSignal.Dispose()
+}
