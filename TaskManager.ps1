@@ -1121,7 +1121,21 @@ $weekSub.Add_Click({ Set-ViewWeek (Get-ThisWeekKey) })
 $navQuestions = New-NavButton 'Questions' $questionTab
 $navLeave     = New-NavButton 'On Leave' $leaveTab
 $sidebar.Controls.AddRange(@($navSettings, $navReports, $navSnoozed, $navLeave, $navQuestions, $navProjects, $navTasks, $weekPanel, $sideTitle))
-$tabs.Add_SelectedIndexChanged({ Update-Nav })
+$tabs.Add_SelectedIndexChanged({ Update-Nav; Update-BottomBar })
+
+# Bottom bar: only show the controls that do something on the current page
+function Update-BottomBar {
+    $page = $tabs.SelectedTab
+    $noBar = [object]::ReferenceEquals($page, $leaveTab) -or [object]::ReferenceEquals($page, $settingsTab)
+    $bottom.Visible = -not $noBar
+    if ($noBar) { return }
+    $isTasks     = [object]::ReferenceEquals($page, $mainTab)
+    $isQuestions = [object]::ReferenceEquals($page, $questionTab)
+    $snoozeBtn.Visible   = -not $isQuestions                            # questions can't be snoozed
+    $unsnoozeBtn.Visible = -not $isQuestions
+    foreach ($c in @($groupLbl, $groupBox, $showDone, $showSnoozed)) { $c.Visible = $isTasks }   # Tasks page view options
+    $searchLbl.Margin = if ($isTasks) { '6,7,0,0' } else { '14,7,0,0' }
+}
 
 $statusBar.BackColor = [System.Drawing.Color]::FromArgb(248, 250, 252)
 
@@ -3794,7 +3808,7 @@ $form.Add_Shown({
         $split.Panel1MinSize = 450; $split.Panel2MinSize = 260
         $split.SplitterDistance = [Math]::Max(450, $split.Width - 340)
     } catch { }
-    Fit-Tabs; Update-Nav
+    Fit-Tabs; Update-Nav; Update-BottomBar
     try { $projSplit.SplitterDistance = [int]($projSplit.Height * 0.42) } catch { }
     Show-Details $null
     Refresh-All
