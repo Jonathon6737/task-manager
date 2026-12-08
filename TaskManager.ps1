@@ -1,5 +1,5 @@
 <#
-  TaskManager.ps1  (Task Manager v1.1) - a no-install task manager GUI for Windows PowerShell 5.1 / PowerShell 7 on Windows.
+  TaskManager.ps1  (Task Manager v1.2) - a no-install task manager GUI for Windows PowerShell 5.1 / PowerShell 7 on Windows.
   Uses only built-in .NET WinForms. Tasks are saved to $HOME\TaskManager.json. An older $HOME\PSTasks.json is copied over
   automatically the first time (the old file is left in place as a backup).
 
@@ -45,7 +45,9 @@
               Questions section.
   Repeating : pick Daily / Weekdays / Weekly / Every 2 weeks / Monthly / Yearly in the Repeat box when adding
               (or right-click a task > Repeat). Marking it done adds the next one with the next due date;
-              un-ticking it takes that next one back if it hasn't been touched.
+              un-ticking it takes that next one back if it hasn't been touched. The next one stays out of sight
+              (listed as Upcoming on the Snoozed page) until its period starts: Daily/Weekdays on its day,
+              Weekly on the Sunday of its week, Monthly on the 1st, Yearly on Jan 1.
   Shortcuts : Enter = add task, Space = done/undo, S = snooze menu, F2 / double-click = edit title, Delete = delete.
               Right-click any task for all options (snooze, move to section, priority, due date...).
 #>
@@ -70,7 +72,7 @@ if (-not $owned) {
 }
 
 $AppName          = 'Task Manager'
-$AppVersion       = '1.1'                                 # shown in the window title
+$AppVersion       = '1.2'                                 # shown in the window title
 $AppTitle         = "$AppName v$AppVersion"
 $DataFile         = Join-Path $HOME 'TaskManager.json'
 $OldDataFile      = Join-Path $HOME 'PSTasks.json'          # name used by earlier versions
@@ -104,7 +106,7 @@ function ConvertTo-DateText($v, [switch]$WithTime) {
 }
 
 function Repair-Task($t) {
-    foreach ($p in 'Id', 'Section', 'Priority', 'Due', 'Done', 'DoneDate', 'SnoozeUntil', 'Created', 'Notes', 'ProjectId', 'Repeat', 'NextId') {
+    foreach ($p in 'Id', 'Section', 'Priority', 'Due', 'Done', 'DoneDate', 'SnoozeUntil', 'Created', 'Notes', 'ProjectId', 'Repeat', 'NextId', 'AutoSnooze') {
         if ($t.PSObject.Properties.Name -notcontains $p) { $t | Add-Member -NotePropertyName $p -NotePropertyValue $null }
     }
     if (-not $t.Id)       { $t.Id = [guid]::NewGuid().ToString() }
@@ -1176,10 +1178,13 @@ function New-TaskRow($t, [string]$mode) {
     $status  = Get-TaskStatus $t
     $dueText = if ($t.Due) { ([datetime]$t.Due).ToString('ddd M/d') } else { '' }
     switch ($mode) {
-        'Snoozed'  { $cells = @($t.Section, ([datetime]$t.SnoozeUntil).ToString('ddd M/d  h:mm tt'), $dueText) }
+        'Snoozed'  {
+            $until = if ($t.AutoSnooze) { 'Upcoming: ' + ([datetime]$t.SnoozeUntil).ToString('ddd M/d') } else { ([datetime]$t.SnoozeUntil).ToString('ddd M/d  h:mm tt') }
+            $cells = @($t.Section, $until, $dueText)
+        }
         'Due date' { $cells = @($t.Section, $t.Priority, $dueText) }
-        'Project'  { $cells = @($t.Section, $t.Priority, $dueText, $(if (Test-Snoozed $t) { 'Snoozed' } else { $status })) }
-        default    { $cells = @($t.Priority, $dueText, $(if (Test-Snoozed $t) { 'Snoozed' } else { $status })) }
+        'Project'  { $cells = @($t.Section, $t.Priority, $dueText, $(if (Test-Snoozed $t) { if ($t.AutoSnooze) { 'Upcoming' } else { 'Snoozed' } } else { $status })) }
+        default    { $cells = @($t.Priority, $dueText, $(if (Test-Snoozed $t) { if ($t.AutoSnooze) { 'Upcoming' } else { 'Snoozed' } } else { $status })) }
     }
     $hasMove = $mode -ne 'Snoozed' -and $mode -ne 'Project'
     if ($hasMove) { $cells += $MoveGlyphs }
@@ -1390,6 +1395,17 @@ function Get-TaskWeekList($t) {
     ,$script:Tasks
 }
 
+# When the next copy of a repeating task should appear
+function Get-RepeatPeriodStart([string]$repeat, [datetime]$due) {
+    switch ($repeat) {
+        'Weekly'        { return Get-WeekStart $due }                        # the Sunday of its week
+        'Every 2 weeks' { return Get-WeekStart $due }
+        'Monthly'       { return New-Object DateTime($due.Year, $due.Month, 1) }
+        'Yearly'        { return New-Object DateTime($due.Year, 1, 1) }
+    }
+    $due.Date                                                           # Daily / Weekdays: its own day
+}
+
 function New-NextOccurrence($t) {
     if (-not $t.Repeat) { return $null }
     $today = (Get-Date).Date
@@ -1402,6 +1418,13 @@ function New-NextOccurrence($t) {
     $copy.Id = [guid]::NewGuid().ToString()
     $copy.Done = $false; $copy.DoneDate = $null; $copy.SnoozeUntil = $null; $copy.NextId = $null
     $copy.Due = $next.ToString('yyyy-MM-dd')
+    # Keep it out of sight until its period starts (tomorrow for Daily, next Sunday for Weekly, ...)
+    $copy | Add-Member -NotePropertyName AutoSnooze -NotePropertyValue $false -Force
+    $showFrom = Get-RepeatPeriodStart $t.Repeat $next
+    if ($showFrom -gt (Get-Date)) {
+        $copy.SnoozeUntil = $showFrom.ToString('yyyy-MM-ddTHH:mm:ss')
+        $copy.AutoSnooze = $true
+    }
     $copy.Created = $today.ToString('yyyy-MM-dd')
     $list = Get-TaskWeekList $t
     foreach ($k in @($script:Weeks.Keys | Sort-Object -Descending)) {       # newest week that has this task
@@ -1452,7 +1475,7 @@ function Toggle-Done {
             $list = Get-TaskWeekList $t
             for ($i = $list.Count - 1; $i -ge 0; $i--) {
                 $x = $list[$i]
-                if ($x.Id -eq $t.NextId -and -not $x.Done -and -not $x.SnoozeUntil) { $list.RemoveAt($i) }
+                if ($x.Id -eq $t.NextId -and -not $x.Done -and (-not $x.SnoozeUntil -or $x.AutoSnooze)) { $list.RemoveAt($i) }
             }
             $t.NextId = $null
         }
@@ -1502,14 +1525,14 @@ function Snooze-Selected([string]$opt) {
     $until = Get-SnoozeTime $opt
     if (-not $until) { return }
     if ($until -le (Get-Date)) { $statusLabel.Text = 'Pick a time in the future.'; return }
-    foreach ($t in $sel) { $t.SnoozeUntil = $until.ToString('yyyy-MM-ddTHH:mm:ss'); $t.Done = $false; $t.DoneDate = $null }
+    foreach ($t in $sel) { $t.SnoozeUntil = $until.ToString('yyyy-MM-ddTHH:mm:ss'); $t.Done = $false; $t.DoneDate = $null; $t.AutoSnooze = $false }
     Save-Data; Request-Refresh
     $statusLabel.Text = "Snoozed $($sel.Count) task(s) until $($until.ToString('ddd M/d h:mm tt'))."
 }
 
 function Unsnooze-Selected {
     $sel = Get-SelectionOrHint; if (-not $sel.Count) { return }
-    foreach ($t in $sel) { $t.SnoozeUntil = $null }
+    foreach ($t in $sel) { $t.SnoozeUntil = $null; $t.AutoSnooze = $false }
     Save-Data; Request-Refresh
 }
 
@@ -1612,11 +1635,14 @@ function Show-DateDialog {
 function Wake-Snoozed {
     $now = Get-Date; $woken = @()
     foreach ($t in @(Get-CurrentWeekTasks)) {
-        if ($t.SnoozeUntil -and -not $t.Done -and [datetime]$t.SnoozeUntil -le $now) { $t.SnoozeUntil = $null; $woken += $t }
+        if ($t.SnoozeUntil -and -not $t.Done -and [datetime]$t.SnoozeUntil -le $now) { $woken += $t }
     }
     if ($woken.Count) {
+        # Upcoming repeating tasks just appear; only tasks you snoozed get a notification
+        $notify = @($woken | Where-Object { -not $_.AutoSnooze })
+        foreach ($t in $woken) { $t.SnoozeUntil = $null; $t.AutoSnooze = $false }
         Save-Data; Request-Refresh
-        Show-Notice 'Back from snooze' ((@($woken | ForEach-Object { $_.Title }) | Select-Object -First 5) -join "`n")
+        if ($notify.Count) { Show-Notice 'Back from snooze' ((@($notify | ForEach-Object { $_.Title }) | Select-Object -First 5) -join "`n") }
     }
 }
 
@@ -2657,6 +2683,7 @@ function Get-QuestionCountText($rep) {
 
 function Get-ReportStatus($t) {
     if ($t.Done) { return 'Completed ' + $(if ($t.DoneDate) { ([datetime]$t.DoneDate).ToString('ddd M/d') } else { '' }) }
+    if ((Test-Snoozed $t) -and $t.AutoSnooze) { return 'Upcoming: ' + ([datetime]$t.SnoozeUntil).ToString('ddd M/d') }
     if (Test-Snoozed $t) {                                             # e.g. "Snoozed until Mon 12/14 6 AM"
         $u = [datetime]$t.SnoozeUntil
         $time = if ($u.Minute) { $u.ToString('h:mm tt') } else { $u.ToString('h tt') }
@@ -2992,7 +3019,7 @@ function Export-Report {
 # =====================================================================
 function Get-BriefingTasks {
     $rank = @{ Critical = 0; High = 1 }
-    @(Get-CurrentWeekTasks | Where-Object { -not $_.Done -and ($_.Priority -eq 'Critical' -or $_.Priority -eq 'High') } |
+    @(Get-CurrentWeekTasks | Where-Object { -not $_.Done -and -not ($_.AutoSnooze -and (Test-Snoozed $_)) -and ($_.Priority -eq 'Critical' -or $_.Priority -eq 'High') } |
         Sort-Object @{ Expression = { $rank[[string]$_.Priority] } },
                     @{ Expression = { if ($_.Due) { [datetime]$_.Due } else { [datetime]::MaxValue } } },
                     @{ Expression = { [string]$_.Title } })
