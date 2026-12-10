@@ -1,5 +1,5 @@
 <#
-  TaskManager.ps1  (Task Manager v1.3) - a no-install task manager GUI for Windows PowerShell 5.1 / PowerShell 7 on Windows.
+  TaskManager.ps1  (Task Manager v1.4) - a no-install task manager GUI for Windows PowerShell 5.1 / PowerShell 7 on Windows.
   Uses only built-in .NET WinForms. Tasks are saved to $HOME\TaskManager.json. An older $HOME\PSTasks.json is copied over
   automatically the first time (the old file is left in place as a backup).
 
@@ -51,6 +51,8 @@
               un-ticking it takes that next one back if it hasn't been touched. The next one stays out of sight
               (listed as Upcoming on the Snoozed page) until its period starts: Daily/Weekdays on its day,
               Weekly on the Sunday of its week, Monthly on the 1st, Yearly on Jan 1.
+              If a repeating task isn't done by the end of its period, it becomes "Missed" (can't be completed;
+              shown with completed ones) and the current period's instance replaces it.
   Shortcuts : Enter = add task, Space = done/undo, S = snooze menu, F2 / double-click = edit title, Delete = delete.
               Right-click any task for all options (snooze, move to section, priority, due date...).
 #>
@@ -75,7 +77,7 @@ if (-not $owned) {
 }
 
 $AppName          = 'Task Manager'
-$AppVersion       = '1.3'                                 # shown in the window title
+$AppVersion       = '1.4'                                 # shown in the window title
 $AppTitle         = "$AppName v$AppVersion"
 $DataFile         = Join-Path $HOME 'TaskManager.json'
 $OldDataFile      = Join-Path $HOME 'PSTasks.json'          # name used by earlier versions
@@ -109,7 +111,7 @@ function ConvertTo-DateText($v, [switch]$WithTime) {
 }
 
 function Repair-Task($t) {
-    foreach ($p in 'Id', 'Section', 'Priority', 'Due', 'Done', 'DoneDate', 'SnoozeUntil', 'Created', 'Notes', 'ProjectId', 'Repeat', 'NextId', 'AutoSnooze', 'IsComment') {
+    foreach ($p in 'Id', 'Section', 'Priority', 'Due', 'Done', 'DoneDate', 'SnoozeUntil', 'Created', 'Notes', 'ProjectId', 'Repeat', 'NextId', 'AutoSnooze', 'IsComment', 'Missed', 'MissedDate') {
         if ($t.PSObject.Properties.Name -notcontains $p) { $t | Add-Member -NotePropertyName $p -NotePropertyValue $null }
     }
     if (-not $t.Id)       { $t.Id = [guid]::NewGuid().ToString() }
@@ -117,6 +119,7 @@ function Repair-Task($t) {
     if (-not $t.Priority) { $t.Priority = 'Normal' }
     $t.Done        = [bool]$t.Done
     $t.IsComment   = [bool]$t.IsComment
+    $t.Missed      = [bool]$t.Missed
     $t.Due         = ConvertTo-DateText $t.Due
     $t.SnoozeUntil = ConvertTo-DateText $t.SnoozeUntil -WithTime
     $t.DoneDate    = ConvertTo-DateText $t.DoneDate
@@ -362,6 +365,7 @@ function Save-Data {
 
 function Get-TaskStatus($t) {
     if ($t.Done) { return 'Done' }
+    if ($t.Missed) { return 'Missed' }
     if ($t.Due) {
         $d = [datetime]$t.Due; $today = (Get-Date).Date
         if ($d -lt $today) { return 'Overdue' }
@@ -1220,6 +1224,8 @@ function New-TaskRow($t, [string]$mode) {
     $color = [System.Drawing.SystemColors]::WindowText; $font = $form.Font
     if ($status -eq 'Done') {
         $color = [System.Drawing.Color]::Gray; $font = $strikeFont
+    } elseif ($status -eq 'Missed') {
+        $color = [System.Drawing.Color]::Gray                              # missed repeat: grey, not crossed out
     } else {
         if ($status -eq 'Overdue')   { $color = [System.Drawing.Color]::Firebrick }
         if ($status -eq 'Due today') { $color = [System.Drawing.Color]::DarkOrange }
@@ -1254,7 +1260,7 @@ $highBack      = [System.Drawing.Color]::FromArgb(255, 242, 212)          # ligh
 
 # Background colour for a task's row by priority (none for Normal/Low or completed tasks)
 function Get-PriorityBack($t) {
-    if ($t.Done) { return [System.Drawing.Color]::Empty }
+    if ($t.Done -or $t.Missed) { return [System.Drawing.Color]::Empty }
     switch ([string]$t.Priority) {
         'Critical' { return $criticalBack }
         'High'     { return $highBack }
@@ -1454,14 +1460,20 @@ function Get-RepeatPeriodStart([string]$repeat, [datetime]$due) {
     $due.Date                                                           # Daily / Weekdays: its own day
 }
 
-function New-NextOccurrence($t) {
+function New-NextOccurrence($t, [switch]$CurrentPeriod) {
     if (-not $t.Repeat) { return $null }
     $today = (Get-Date).Date
     $base  = if ($t.Due) { [datetime]$t.Due } else { $today }
     $next  = Get-NextDue $t.Repeat $base
     if (-not $next) { return $null }
     $guard = 0
-    while ($next -lt $today -and $guard -lt 1000) { $next = Get-NextDue $t.Repeat $next; $guard++ }   # skip missed dates
+    if ($CurrentPeriod) {
+        # The instance for this period: this day / week / month / year (it may already be past its due day)
+        $nowStart = Get-RepeatPeriodStart $t.Repeat $today
+        while ((Get-RepeatPeriodStart $t.Repeat $next) -lt $nowStart -and $guard -lt 1000) { $next = Get-NextDue $t.Repeat $next; $guard++ }
+    } else {
+        while ($next -lt $today -and $guard -lt 1000) { $next = Get-NextDue $t.Repeat $next; $guard++ }   # skip missed dates
+    }
     $copy = Copy-Record $t
     $copy.Id = [guid]::NewGuid().ToString()
     $copy.Done = $false; $copy.DoneDate = $null; $copy.SnoozeUntil = $null; $copy.NextId = $null
@@ -1509,10 +1521,37 @@ function Test-FinishedBeforeView($t, [string]$doneProp = 'Done', [string]$datePr
     (Get-WeekKey ([datetime]$t.$dateProp)) -lt $script:ViewWeek
 }
 
+# ---------------------------------------------------------------------
+#  A repeating task left undone past its period (day / week / month / year) is "Missed": it can't be
+#  completed any more, and the instance for the current period takes its place.
+# ---------------------------------------------------------------------
+$script:LastRepeatCheck = $null
+function Update-RepeatingTasks {
+    $today = (Get-Date).Date
+    $changed = $false
+    foreach ($t in @(Get-CurrentWeekTasks)) {
+        if (-not $t.Repeat -or $t.Done -or $t.Missed -or $t.IsComment -or -not $t.Due) { continue }
+        if (Test-Snoozed $t) { continue }                                  # upcoming or snoozed: leave it alone
+        $due = [datetime]$t.Due
+        if ((Get-RepeatPeriodStart $t.Repeat $due) -ge (Get-RepeatPeriodStart $t.Repeat $today)) { continue }   # still its period
+        $t.Missed = $true
+        $t.MissedDate = $today.ToString('yyyy-MM-dd')
+        if (-not $t.NextId) { [void](New-NextOccurrence $t -CurrentPeriod) }
+        $changed = $true
+    }
+    $script:LastRepeatCheck = $today
+    if ($changed) { Save-Data; Request-Refresh }
+}
+function Test-RepeatRollover { if ($script:LastRepeatCheck -ne (Get-Date).Date) { Update-RepeatingTasks } }
+
 function Toggle-Done {
     $sel = Get-SelectionOrHint; if (-not $sel.Count) { return }
-    $sel = @($sel | Where-Object { -not $_.IsComment })                  # comments can't be done
-    if (-not $sel.Count) { $statusLabel.Text = 'Comments are notes, so they can''t be marked done.'; return }
+    $missed = @($sel | Where-Object { $_.Missed })
+    $sel = @($sel | Where-Object { -not $_.IsComment -and -not $_.Missed })  # comments and missed repeats can't be done
+    if (-not $sel.Count) {
+        $statusLabel.Text = if ($missed.Count) { 'That one was missed and can''t be completed. Complete the current one instead.' } else { 'Comments are notes, so they can''t be marked done.' }
+        return
+    }
     $made = @()
     foreach ($t in $sel) {
         $t.Done = -not [bool]$t.Done
@@ -1572,7 +1611,7 @@ function Get-SnoozeTime([string]$opt) {
 
 function Snooze-Selected([string]$opt) {
     $sel = Get-SelectionOrHint; if (-not $sel.Count) { return }
-    $sel = @($sel | Where-Object { -not $_.IsComment })                  # comments can't be snoozed
+    $sel = @($sel | Where-Object { -not $_.IsComment -and -not $_.Missed })   # comments and missed repeats can't be snoozed
     if (-not $sel.Count) { $statusLabel.Text = 'Comments can''t be snoozed.'; return }
     $until = Get-SnoozeTime $opt
     if (-not $until) { return }
@@ -2254,6 +2293,10 @@ function Test-GroupCollapsed([string]$k) {
 function Test-ShownOnTasksTab($t) {
     if (-not (Test-Match $t)) { return $false }
     if ($t.IsComment) { return [bool]$showComments.Checked }
+    if ($t.Missed) {                                                   # missed repeats show with completed ones
+        if (Test-FinishedBeforeView $t 'Missed' 'MissedDate') { return $false }
+        return [bool]$showDone.Checked
+    }
     if (Test-FinishedBeforeView $t) { return $false }                  # finished in an earlier week
     if ($t.Done) { return [bool]$showDone.Checked }
     if (Test-Snoozed $t) { return [bool]$showSnoozed.Checked }
@@ -2264,7 +2307,7 @@ function Get-Groups {
     $shown  = @($script:Tasks | Where-Object { Test-ShownOnTasksTab $_ })
     $groups = @()
     if ($script:GroupBy -eq 'Due date') {
-        $notDone = @($shown | Where-Object { -not $_.Done -and -not $_.IsComment })
+        $notDone = @($shown | Where-Object { -not $_.Done -and -not $_.IsComment -and -not $_.Missed })
         foreach ($b in 'Overdue', 'Today', 'Next 7 days', 'Later', 'No due date') {
             $items = @($notDone | Where-Object { (Get-DueBucket $_) -eq $b })
             $groups += @{ Key = "D:$b"; Name = $b; Section = $null; Items = $items; Total = $items.Count; Depth = 0; HasChildren = $false; Hidden = $false }
@@ -2273,14 +2316,14 @@ function Get-Groups {
         if ($notes.Count) {
             $groups += @{ Key = 'D:Comments'; Name = 'Comments'; Section = $null; Items = $notes; Total = $notes.Count; Depth = 0; HasChildren = $false; Hidden = $false }
         }
-        $done = @($shown | Where-Object { $_.Done })                 # no sections in this view, so completed get their own group
+        $done = @($shown | Where-Object { $_.Done -or $_.Missed })    # no sections in this view, so completed get their own group
         if ($showDone.Checked) {
             $groups += @{ Key = 'Completed'; Name = 'Completed'; Section = $null; Items = $done; Total = $done.Count; Depth = 0; HasChildren = $false; Hidden = $false }
         }
     } else {
         # Completed and snoozed tasks (when shown) stay in their own section.
         # The count on each heading is open work only: active + snoozed (completed never counts).
-        $openWork = @($script:Tasks | Where-Object { -not $_.Done -and -not $_.IsComment -and (Test-Match $_) })
+        $openWork = @($script:Tasks | Where-Object { -not $_.Done -and -not $_.IsComment -and -not $_.Missed -and (Test-Match $_) })
         foreach ($s in $script:Sections) {
             $block = @(Get-SectionBlock $s)
             $groups += @{
@@ -2350,9 +2393,9 @@ function Refresh-Main {
         if ($count -gt 0) {
             $body = New-SectionList $cols
             $body.BeginUpdate()
-            $open = @(Sort-Tasks @($g.Items | Where-Object { -not $_.Done -and -not $_.IsComment }))
+            $open = @(Sort-Tasks @($g.Items | Where-Object { -not $_.Done -and -not $_.IsComment -and -not $_.Missed }))
             $open += @($g.Items | Where-Object { $_.IsComment } | Sort-Object { [string]$_.Created }, { [string]$_.Title })   # comments under the open tasks
-            $done = @(Sort-Tasks @($g.Items | Where-Object { $_.Done }))   # completed at the bottom of the section
+            $done = @(Sort-Tasks @($g.Items | Where-Object { $_.Done -or $_.Missed }))   # completed (and missed) at the bottom
             foreach ($t in $open + $done) { if ($t) { [void]$body.Items.Add((New-TaskRow $t $mode)) } }
             $body.EndUpdate()
             $body.Height = $count * [Math]::Max($RowHeight, $script:MeasuredRowHeight) + 4
@@ -2437,7 +2480,7 @@ function Refresh-Snoozed {
 }
 
 function Update-Status {
-    $open    = @($script:Tasks | Where-Object { -not $_.Done -and -not $_.IsComment -and -not (Test-Snoozed $_) })
+    $open    = @($script:Tasks | Where-Object { -not $_.Done -and -not $_.IsComment -and -not $_.Missed -and -not (Test-Snoozed $_) })
     $overdue = @($open | Where-Object { (Get-TaskStatus $_) -eq 'Overdue' }).Count
     $snoozed = @($script:Tasks | Where-Object { Test-Snoozed $_ }).Count
     $openWork = $open.Count + $snoozed                                # active + snoozed; completed doesn't count
@@ -2478,7 +2521,7 @@ function Get-ProjectTasks($p) { @(Get-TaskPool $script:ViewWeek | Where-Object {
 function Get-ProjectState($p) {
     if ($p.Status -eq 'Completed') { return 'Completed' }
     $tasks = @(Get-ProjectTasks $p)
-    if ($tasks.Count -and -not @($tasks | Where-Object { -not $_.Done }).Count) { return 'Completed' }
+    if ($tasks.Count -and -not @($tasks | Where-Object { -not $_.Done -and -not $_.Missed }).Count) { return 'Completed' }
     [string]$p.Status
 }
 
@@ -2518,7 +2561,7 @@ function Refresh-Projects {
                     @{ Expression = { if ($_.Due) { [datetime]$_.Due } else { [datetime]::MaxValue } } },
                     @{ Expression = { [string]$_.Name } })
     foreach ($p in $shown) {
-        $tasks = @(Get-ProjectTasks $p)
+        $tasks = @(Get-ProjectTasks $p | Where-Object { -not $_.Missed })     # missed repeats don't count
         $total = $tasks.Count
         $done  = @($tasks | Where-Object { $_.Done }).Count
         $progress = if ($total) { "$done of $total done  ($([int](100 * $done / $total))%)" } else { 'No tasks yet' }
@@ -2713,7 +2756,7 @@ function Get-Report {
     $open = @()
     if (-not $onlyDone.Checked) {
         $open = @(Sort-Tasks @($pool | Where-Object {
-            -not $_.Done -and -not $_.IsComment -and (Test-Match $_) -and (
+            -not $_.Done -and -not $_.IsComment -and -not $_.Missed -and (Test-Match $_) -and (
                 (Test-InRange $_.Created $r) -or (Test-InRange $_.Due $r) -or ($_.Due -and [datetime]$_.Due -lt $today))
         }))
     }
@@ -3104,7 +3147,7 @@ function Export-Report {
 # =====================================================================
 function Get-BriefingTasks {
     $rank = @{ Critical = 0; High = 1 }
-    @(Get-CurrentWeekTasks | Where-Object { -not $_.Done -and -not ($_.AutoSnooze -and (Test-Snoozed $_)) -and ($_.Priority -eq 'Critical' -or $_.Priority -eq 'High') } |
+    @(Get-CurrentWeekTasks | Where-Object { -not $_.Done -and -not $_.Missed -and -not ($_.AutoSnooze -and (Test-Snoozed $_)) -and ($_.Priority -eq 'Critical' -or $_.Priority -eq 'High') } |
         Sort-Object @{ Expression = { $rank[[string]$_.Priority] } },
                     @{ Expression = { if ($_.Due) { [datetime]$_.Due } else { [datetime]::MaxValue } } },
                     @{ Expression = { [string]$_.Title } })
@@ -3364,7 +3407,7 @@ function Test-NewWeek {
     if (-not $prev) { Save-Data; return }
 
     $pw = $script:Weeks[$prev]
-    $tasks    = @($pw.Tasks | Where-Object { -not $_.Done })            # active + snoozed
+    $tasks    = @($pw.Tasks | Where-Object { -not $_.Done -and -not $_.Missed })   # active + snoozed
     $projects = @(Get-OpenProjects $pw)
     $questions = @($pw.Questions | Where-Object { -not $_.Answered })
     if (-not $tasks.Count -and -not $projects.Count -and -not $questions.Count) { Save-Data; return }
@@ -3776,7 +3819,7 @@ $detNotes.Add_Leave({ Save-Notes })
 #  and let the person add it anyway, jump to the existing one, or cancel.
 # ---------------------------------------------------------------------
 function Confirm-NewTask([string]$title) {
-    $existing = @($script:Tasks | Where-Object { -not $_.Done -and -not $_.IsComment -and ([string]$_.Title).Trim() -ieq $title })
+    $existing = @($script:Tasks | Where-Object { -not $_.Done -and -not $_.IsComment -and -not $_.Missed -and ([string]$_.Title).Trim() -ieq $title })
     if (-not $existing.Count) { return $true }
     $t = $existing[0]
 
@@ -3918,7 +3961,7 @@ Connect-WheelScroll $colHeader
 
 $wakeTimer = New-Object System.Windows.Forms.Timer
 $wakeTimer.Interval = 30000
-$wakeTimer.Add_Tick({ Test-WeekRollover; Wake-Snoozed; Test-DailyBriefing })
+$wakeTimer.Add_Tick({ Test-WeekRollover; Test-RepeatRollover; Wake-Snoozed; Test-DailyBriefing })
 
 # Another copy was started: come to the front instead
 $showTimer = New-Object System.Windows.Forms.Timer
@@ -3952,6 +3995,7 @@ $form.Add_Shown({
     Show-Details $null
     Refresh-All
     Test-NewWeek                                                       # new week? offer to bring last week's work over
+    Update-RepeatingTasks                                              # missed repeats -> this period's instance
     $titleBox.Focus()
     Wake-Snoozed
     $overdue = @(Get-CurrentWeekTasks | Where-Object { -not (Test-Snoozed $_) -and (Get-TaskStatus $_) -eq 'Overdue' }).Count
