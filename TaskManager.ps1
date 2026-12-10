@@ -1,5 +1,5 @@
 <#
-  TaskManager.ps1  (Task Manager v1.2) - a no-install task manager GUI for Windows PowerShell 5.1 / PowerShell 7 on Windows.
+  TaskManager.ps1  (Task Manager v1.3) - a no-install task manager GUI for Windows PowerShell 5.1 / PowerShell 7 on Windows.
   Uses only built-in .NET WinForms. Tasks are saved to $HOME\TaskManager.json. An older $HOME\PSTasks.json is copied over
   automatically the first time (the old file is left in place as a backup).
 
@@ -25,6 +25,9 @@
   Details   : select a task to see and type its details in the pane on the right (saved automatically).
               A grey preview of the details shows after each task's title (cut off before the next column);
               hover over a task to see more. Search looks in details too.
+  Comments  : tick "Comment" next to Add to put a note in a section instead of a task (no priority, due date,
+              project, repeat or status). Show/hide them with "Comments" in the bottom bar (on by default);
+              reports show them too ("Show comments", on by default).
   Priority  : Critical, High, Normal, Low. Critical tasks are bold on light red, High tasks bold on light amber.
   Tasks tab : empty sections collapse automatically (click to peek inside). "Show completed" keeps done tasks
               in their own section (crossed out, at the bottom). "Show snoozed" (off by default) shows snoozed
@@ -72,7 +75,7 @@ if (-not $owned) {
 }
 
 $AppName          = 'Task Manager'
-$AppVersion       = '1.2'                                 # shown in the window title
+$AppVersion       = '1.3'                                 # shown in the window title
 $AppTitle         = "$AppName v$AppVersion"
 $DataFile         = Join-Path $HOME 'TaskManager.json'
 $OldDataFile      = Join-Path $HOME 'PSTasks.json'          # name used by earlier versions
@@ -106,13 +109,14 @@ function ConvertTo-DateText($v, [switch]$WithTime) {
 }
 
 function Repair-Task($t) {
-    foreach ($p in 'Id', 'Section', 'Priority', 'Due', 'Done', 'DoneDate', 'SnoozeUntil', 'Created', 'Notes', 'ProjectId', 'Repeat', 'NextId', 'AutoSnooze') {
+    foreach ($p in 'Id', 'Section', 'Priority', 'Due', 'Done', 'DoneDate', 'SnoozeUntil', 'Created', 'Notes', 'ProjectId', 'Repeat', 'NextId', 'AutoSnooze', 'IsComment') {
         if ($t.PSObject.Properties.Name -notcontains $p) { $t | Add-Member -NotePropertyName $p -NotePropertyValue $null }
     }
     if (-not $t.Id)       { $t.Id = [guid]::NewGuid().ToString() }
     if (-not $t.Section)  { $t.Section = [string]$script:Sections[0] }
     if (-not $t.Priority) { $t.Priority = 'Normal' }
     $t.Done        = [bool]$t.Done
+    $t.IsComment   = [bool]$t.IsComment
     $t.Due         = ConvertTo-DateText $t.Due
     $t.SnoozeUntil = ConvertTo-DateText $t.SnoozeUntil -WithTime
     $t.DoneDate    = ConvertTo-DateText $t.DoneDate
@@ -495,10 +499,10 @@ $top.BackColor = [System.Drawing.Color]::White
 Add-EdgeLine $top 'Bottom'
 
 $titleBox = New-Object System.Windows.Forms.TextBox
-$titleBox.Width = 250
+$titleBox.Width = 215
 
 $sectionBox = New-Object System.Windows.Forms.ComboBox
-$sectionBox.DropDownStyle = 'DropDownList'; $sectionBox.Width = 140
+$sectionBox.DropDownStyle = 'DropDownList'; $sectionBox.Width = 130
 
 $prio = New-Object System.Windows.Forms.ComboBox
 $prio.DropDownStyle = 'DropDownList'; $prio.Width = 80
@@ -509,7 +513,7 @@ $duePicker.Format = 'Short'; $duePicker.Width = 125
 $duePicker.ShowCheckBox = $true; $duePicker.Checked = $false        # tick the box to set a due date
 
 $projectBox = New-Object System.Windows.Forms.ComboBox
-$projectBox.DropDownStyle = 'DropDownList'; $projectBox.Width = 140; $projectBox.DropDownWidth = 260
+$projectBox.DropDownStyle = 'DropDownList'; $projectBox.Width = 125; $projectBox.DropDownWidth = 260
 
 $addBtn = New-Object System.Windows.Forms.Button
 $addBtn.Text = 'Add'; $addBtn.Width = 70
@@ -527,7 +531,15 @@ $repeatBox.Add_SelectedIndexChanged({                    # a repeating task need
     if ($repeatBox.SelectedIndex -gt 0 -and -not $duePicker.Checked) { $duePicker.Value = (Get-Date).Date; $duePicker.Checked = $true }
 })
 
-$top.Controls.AddRange(@($titleBox, $sectionBox, $projectBox, $prio, $duePicker, $repeatBox, $addBtn, $addSectionBtn))
+# "Comment": add a note into a section instead of a task (no priority, due date, project, repeat or status)
+$commentChk = New-Object System.Windows.Forms.CheckBox
+$commentChk.Text = 'Comment'; $commentChk.AutoSize = $true; $commentChk.Margin = '6,6,2,0'
+$commentChk.Add_CheckedChanged({
+    foreach ($c in @($projectBox, $prio, $duePicker, $repeatBox)) { $c.Enabled = -not $commentChk.Checked }
+    $addBtn.Text = if ($commentChk.Checked) { 'Add note' } else { 'Add' }
+})
+
+$top.Controls.AddRange(@($titleBox, $sectionBox, $projectBox, $prio, $duePicker, $repeatBox, $commentChk, $addBtn, $addSectionBtn))
 
 # =====================================================================
 #  Bottom bar: actions, grouping, filter
@@ -555,18 +567,24 @@ $groupBox.DropDownStyle = 'DropDownList'; $groupBox.Width = 95
 [void]$groupBox.Items.AddRange(@('Section', 'Due date'))
 
 $showDone = New-Object System.Windows.Forms.CheckBox
-$showDone.Text = 'Show completed'; $showDone.AutoSize = $true; $showDone.Margin = '10,6,6,0'
+$showLbl = New-Object System.Windows.Forms.Label
+$showLbl.Text = 'Show:'; $showLbl.AutoSize = $true; $showLbl.Margin = '12,7,0,0'
+$showDone.Text = 'Completed'; $showDone.AutoSize = $true; $showDone.Margin = '4,6,4,0'
 
 $showSnoozed = New-Object System.Windows.Forms.CheckBox
-$showSnoozed.Text = 'Show snoozed'; $showSnoozed.AutoSize = $true; $showSnoozed.Margin = '4,6,6,0'
+$showSnoozed.Text = 'Snoozed'; $showSnoozed.AutoSize = $true; $showSnoozed.Margin = '4,6,4,0'
 $showSnoozed.Checked = $false                                                   # off by default
+
+$showComments = New-Object System.Windows.Forms.CheckBox
+$showComments.Text = 'Comments'; $showComments.AutoSize = $true; $showComments.Margin = '4,6,6,0'
+$showComments.Checked = $true                                                   # on by default
 
 $searchLbl = New-Object System.Windows.Forms.Label
 $searchLbl.Text = 'Search:'; $searchLbl.AutoSize = $true; $searchLbl.Margin = '6,7,0,0'
 $search = New-Object System.Windows.Forms.TextBox
 $search.Width = 240
 
-$bottom.Controls.AddRange(@($doneBtn, $snoozeBtn, $unsnoozeBtn, $delBtn, $groupLbl, $groupBox, $showDone, $showSnoozed, $searchLbl, $search))
+$bottom.Controls.AddRange(@($doneBtn, $snoozeBtn, $unsnoozeBtn, $delBtn, $groupLbl, $groupBox, $showLbl, $showDone, $showSnoozed, $showComments, $searchLbl, $search))
 
 $statusBar   = New-Object System.Windows.Forms.StatusStrip
 $statusLabel = New-Object System.Windows.Forms.ToolStripStatusLabel
@@ -697,6 +715,9 @@ $periodLbl.Text = 'Period:'; $periodLbl.AutoSize = $true; $periodLbl.Margin = '4
 $periodBox = New-Object System.Windows.Forms.ComboBox
 $periodBox.DropDownStyle = 'DropDownList'; $periodBox.Width = 110
 [void]$periodBox.Items.AddRange(@('Today', 'This week', 'Last week', 'This month', 'Last month', 'This year')); $periodBox.SelectedItem = 'This week'
+$repShowComments = New-Object System.Windows.Forms.CheckBox
+$repShowComments.Text = 'Show comments'; $repShowComments.AutoSize = $true; $repShowComments.Margin = '4,6,12,0'
+$repShowComments.Checked = $true                                                # on by default
 $onlyDone = New-Object System.Windows.Forms.CheckBox
 $onlyDone.Text = 'Only show completed'; $onlyDone.AutoSize = $true; $onlyDone.Margin = '12,6,12,0'
 $reportGroupLbl = New-Object System.Windows.Forms.Label
@@ -712,7 +733,7 @@ $reportDetailsBox.DropDownStyle = 'DropDownList'; $reportDetailsBox.Width = 100
 $copyReportBtn   = New-BarButton 'Copy report' 95
 $exportReportBtn = New-BarButton 'Export CSV...' 100
 $reportBar.Controls.AddRange(@($periodLbl, $periodBox, $reportGroupLbl, $reportGroupBox, $reportDetailsLbl, $reportDetailsBox,
-                               $onlyDone, $copyReportBtn, $exportReportBtn))
+                               $onlyDone, $repShowComments, $copyReportBtn, $exportReportBtn))
 
 $reportSummary = New-Object System.Windows.Forms.Label
 $reportSummary.Dock = 'Top'; $reportSummary.Height = 62; $reportSummary.Padding = '6,4,6,0'
@@ -1135,7 +1156,7 @@ function Update-BottomBar {
     $isQuestions = [object]::ReferenceEquals($page, $questionTab)
     $snoozeBtn.Visible   = -not $isQuestions                            # questions can't be snoozed
     $unsnoozeBtn.Visible = -not $isQuestions
-    foreach ($c in @($groupLbl, $groupBox, $showDone, $showSnoozed)) { $c.Visible = $isTasks }   # Tasks page view options
+    foreach ($c in @($groupLbl, $groupBox, $showLbl, $showDone, $showSnoozed, $showComments)) { $c.Visible = $isTasks }   # Tasks page view options
     $searchLbl.Margin = if ($isTasks) { '6,7,0,0' } else { '14,7,0,0' }
 }
 
@@ -1175,6 +1196,7 @@ function Set-ColumnWidths($lv, $cols, [int]$w) {
 }
 
 function New-TaskRow($t, [string]$mode) {
+    if ($t.IsComment) { return New-CommentRow $t $mode }
     $status  = Get-TaskStatus $t
     $dueText = if ($t.Due) { ([datetime]$t.Due).ToString('ddd M/d') } else { '' }
     switch ($mode) {
@@ -1345,6 +1367,32 @@ function Enable-DetailsDraw($lv) {
     $lv.Add_ColumnWidthChanged({ $this.Invalidate() })
 }
 
+# A comment row: italic purple-grey text, no priority / due / status
+$commentColor = [System.Drawing.Color]::FromArgb(92, 80, 140)
+$italicFont   = New-Object System.Drawing.Font($form.Font, [System.Drawing.FontStyle]::Italic)
+function New-CommentRow($t, [string]$mode) {
+    switch ($mode) {
+        'Snoozed'  { $cells = @($t.Section, '', '') }
+        'Due date' { $cells = @($t.Section, '', '') }
+        'Project'  { $cells = @($t.Section, '', '', 'Comment') }
+        default    { $cells = @('', '', 'Comment') }
+    }
+    $hasMove = $mode -ne 'Snoozed' -and $mode -ne 'Project'
+    if ($hasMove) { $cells += $MoveGlyphs }
+    $item = New-Object System.Windows.Forms.ListViewItem([string]$t.Title)
+    foreach ($c in $cells) { [void]$item.SubItems.Add([string]$c) }
+    $item.Tag = $t; $item.ToolTipText = Get-NotePreview $t
+    $item.UseItemStyleForSubItems = $false
+    $last = $item.SubItems.Count - 1
+    for ($i = 0; $i -le $last; $i++) {
+        $item.SubItems[$i].BackColor = [System.Drawing.SystemColors]::Window
+        if ($hasMove -and $i -eq $last) { $item.SubItems[$i].ForeColor = [System.Drawing.Color]::SteelBlue; $item.SubItems[$i].Font = $form.Font }
+        else { $item.SubItems[$i].ForeColor = $commentColor; $item.SubItems[$i].Font = $italicFont }
+    }
+    $item.ForeColor = $commentColor; $item.Font = $italicFont
+    $item
+}
+
 function Format-Header([string]$name, [int]$count, [bool]$collapsed) {
     $arrow = if ($collapsed) { [char]0x25B6 } else { [char]0x25BC }
     "$arrow   $name   ($count)"
@@ -1463,6 +1511,8 @@ function Test-FinishedBeforeView($t, [string]$doneProp = 'Done', [string]$datePr
 
 function Toggle-Done {
     $sel = Get-SelectionOrHint; if (-not $sel.Count) { return }
+    $sel = @($sel | Where-Object { -not $_.IsComment })                  # comments can't be done
+    if (-not $sel.Count) { $statusLabel.Text = 'Comments are notes, so they can''t be marked done.'; return }
     $made = @()
     foreach ($t in $sel) {
         $t.Done = -not [bool]$t.Done
@@ -1522,6 +1572,8 @@ function Get-SnoozeTime([string]$opt) {
 
 function Snooze-Selected([string]$opt) {
     $sel = Get-SelectionOrHint; if (-not $sel.Count) { return }
+    $sel = @($sel | Where-Object { -not $_.IsComment })                  # comments can't be snoozed
+    if (-not $sel.Count) { $statusLabel.Text = 'Comments can''t be snoozed.'; return }
     $until = Get-SnoozeTime $opt
     if (-not $until) { return }
     if ($until -le (Get-Date)) { $statusLabel.Text = 'Pick a time in the future.'; return }
@@ -2038,6 +2090,10 @@ $rowMenu.Add_Opening({
     $sel = @(Get-SelectedTasks)
     if ($sel.Count -eq 0) { $_.Cancel = $true; return }
     $miUnsnooze.Visible = [bool](@($sel | Where-Object { $_.SnoozeUntil }).Count)
+    # Comments only get the options that make sense for a note
+    $allNotes = -not @($sel | Where-Object { -not $_.IsComment }).Count
+    foreach ($mi in @($miDone, $miSnooze, $miProject, $miPriority, $miDue, $miRepeat)) { $mi.Visible = -not $allNotes }
+    if ($allNotes) { $miUnsnooze.Visible = $false }
     $miMove.DropDownItems.Clear()
     foreach ($s in $script:Sections) { [void]$miMove.DropDownItems.Add((New-MenuItem $s { Set-SelectedProperty 'Section' $this.Tag } $s)) }
     $miRepeat.DropDownItems.Clear()
@@ -2197,6 +2253,7 @@ function Test-GroupCollapsed([string]$k) {
 # Which tasks show on the Tasks tab: open ones, plus completed and/or snoozed ones when those boxes are ticked
 function Test-ShownOnTasksTab($t) {
     if (-not (Test-Match $t)) { return $false }
+    if ($t.IsComment) { return [bool]$showComments.Checked }
     if (Test-FinishedBeforeView $t) { return $false }                  # finished in an earlier week
     if ($t.Done) { return [bool]$showDone.Checked }
     if (Test-Snoozed $t) { return [bool]$showSnoozed.Checked }
@@ -2207,10 +2264,14 @@ function Get-Groups {
     $shown  = @($script:Tasks | Where-Object { Test-ShownOnTasksTab $_ })
     $groups = @()
     if ($script:GroupBy -eq 'Due date') {
-        $notDone = @($shown | Where-Object { -not $_.Done })
+        $notDone = @($shown | Where-Object { -not $_.Done -and -not $_.IsComment })
         foreach ($b in 'Overdue', 'Today', 'Next 7 days', 'Later', 'No due date') {
             $items = @($notDone | Where-Object { (Get-DueBucket $_) -eq $b })
             $groups += @{ Key = "D:$b"; Name = $b; Section = $null; Items = $items; Total = $items.Count; Depth = 0; HasChildren = $false; Hidden = $false }
+        }
+        $notes = @($shown | Where-Object { $_.IsComment })
+        if ($notes.Count) {
+            $groups += @{ Key = 'D:Comments'; Name = 'Comments'; Section = $null; Items = $notes; Total = $notes.Count; Depth = 0; HasChildren = $false; Hidden = $false }
         }
         $done = @($shown | Where-Object { $_.Done })                 # no sections in this view, so completed get their own group
         if ($showDone.Checked) {
@@ -2219,7 +2280,7 @@ function Get-Groups {
     } else {
         # Completed and snoozed tasks (when shown) stay in their own section.
         # The count on each heading is open work only: active + snoozed (completed never counts).
-        $openWork = @($script:Tasks | Where-Object { -not $_.Done -and (Test-Match $_) })
+        $openWork = @($script:Tasks | Where-Object { -not $_.Done -and -not $_.IsComment -and (Test-Match $_) })
         foreach ($s in $script:Sections) {
             $block = @(Get-SectionBlock $s)
             $groups += @{
@@ -2289,7 +2350,8 @@ function Refresh-Main {
         if ($count -gt 0) {
             $body = New-SectionList $cols
             $body.BeginUpdate()
-            $open = @(Sort-Tasks @($g.Items | Where-Object { -not $_.Done }))
+            $open = @(Sort-Tasks @($g.Items | Where-Object { -not $_.Done -and -not $_.IsComment }))
+            $open += @($g.Items | Where-Object { $_.IsComment } | Sort-Object { [string]$_.Created }, { [string]$_.Title })   # comments under the open tasks
             $done = @(Sort-Tasks @($g.Items | Where-Object { $_.Done }))   # completed at the bottom of the section
             foreach ($t in $open + $done) { if ($t) { [void]$body.Items.Add((New-TaskRow $t $mode)) } }
             $body.EndUpdate()
@@ -2375,7 +2437,7 @@ function Refresh-Snoozed {
 }
 
 function Update-Status {
-    $open    = @($script:Tasks | Where-Object { -not $_.Done -and -not (Test-Snoozed $_) })
+    $open    = @($script:Tasks | Where-Object { -not $_.Done -and -not $_.IsComment -and -not (Test-Snoozed $_) })
     $overdue = @($open | Where-Object { (Get-TaskStatus $_) -eq 'Overdue' }).Count
     $snoozed = @($script:Tasks | Where-Object { Test-Snoozed $_ }).Count
     $openWork = $open.Count + $snoozed                                # active + snoozed; completed doesn't count
@@ -2646,12 +2708,12 @@ function Get-Report {
     $r = Get-ReportRange ([string]$periodBox.SelectedItem)
     $today = (Get-Date).Date
     $pool = Get-TaskPool                                               # every week (latest copy of each task)
-    $completed = @($pool | Where-Object { $_.Done -and (Test-InRange $_.DoneDate $r) -and (Test-Match $_) } |
+    $completed = @($pool | Where-Object { $_.Done -and -not $_.IsComment -and (Test-InRange $_.DoneDate $r) -and (Test-Match $_) } |
                    Sort-Object @{ Expression = { [datetime]$_.DoneDate }; Descending = $true }, @{ Expression = { [string]$_.Title } })
     $open = @()
     if (-not $onlyDone.Checked) {
         $open = @(Sort-Tasks @($pool | Where-Object {
-            -not $_.Done -and (Test-Match $_) -and (
+            -not $_.Done -and -not $_.IsComment -and (Test-Match $_) -and (
                 (Test-InRange $_.Created $r) -or (Test-InRange $_.Due $r) -or ($_.Due -and [datetime]$_.Due -lt $today))
         }))
     }
@@ -2664,7 +2726,19 @@ function Get-Report {
         $qOpen = @($qPool | Where-Object { -not $_.Answered -and (Test-Match $_) -and (-not $_.Created -or ([datetime]$_.Created).Date -le $r.End) } |
                    Sort-Object { [string]$_.Created })
     }
-    @{ Range = $r; Completed = $completed; Open = $open; QAnswered = $qAnswered; QOpen = $qOpen; Leave = @(Get-LeaveForRange $r) }
+    $comments = if ($repShowComments.Checked) { @(Get-ReportComments $r) } else { @() }
+    @{ Range = $r; Completed = $completed; Open = $open; Comments = $comments; QAnswered = $qAnswered; QOpen = $qOpen; Leave = @(Get-LeaveForRange $r) }
+}
+
+# Comments in the weeks the period touches (latest copy of each), so a comment deleted later doesn't come back
+function Get-ReportComments($r) {
+    $latest = [ordered]@{}
+    foreach ($k in @($script:Weeks.Keys | Sort-Object)) {
+        $ws = [datetime]$k
+        if ($ws -gt $r.End -or $ws.AddDays(6) -lt $r.Start) { continue }
+        foreach ($t in $script:Weeks[$k].Tasks) { if ($t.IsComment -and (Test-Match $t)) { $latest[[string]$t.Id] = $t } }
+    }
+    @($latest.Values | Sort-Object { [string]$_.Created }, { [string]$_.Title })
 }
 
 function Get-ReportLeaveDays($rep) {
@@ -2682,6 +2756,7 @@ function Get-QuestionCountText($rep) {
 }
 
 function Get-ReportStatus($t) {
+    if ($t.IsComment) { return 'Comment' }
     if ($t.Done) { return 'Completed ' + $(if ($t.DoneDate) { ([datetime]$t.DoneDate).ToString('ddd M/d') } else { '' }) }
     if ((Test-Snoozed $t) -and $t.AutoSnooze) { return 'Upcoming: ' + ([datetime]$t.SnoozeUntil).ToString('ddd M/d') }
     if (Test-Snoozed $t) {                                             # e.g. "Snoozed until Mon 12/14 6 AM"
@@ -2750,20 +2825,22 @@ function Test-BySection { [string]$reportGroupBox.SelectedItem -eq 'Sections' }
 function Get-ReportGroups($rep) {
     $groups = @()
     if (Test-BySection) {
-        $all = @($rep.Completed) + @($rep.Open)
+        $all = @($rep.Completed) + @($rep.Open) + @($rep.Comments)
         $known = @{}
         foreach ($s in $script:Sections) {
             $known[$s] = $true
             $done = @($rep.Completed | Where-Object { $_.Section -eq $s })
             $open = @($rep.Open | Where-Object { $_.Section -eq $s })
-            if (-not ($done.Count + $open.Count)) { continue }
-            $groups += @{ Title = "$($s.ToUpper())      ($(Get-CountText $done.Count $open.Count))"; Tasks = @($done + $open) }
+            $notes = @($rep.Comments | Where-Object { $_.Section -eq $s })    # comments sit in their section, after the tasks
+            if (-not ($done.Count + $open.Count + $notes.Count)) { continue }
+            $groups += @{ Title = "$($s.ToUpper())      ($(Get-CountText $done.Count $open.Count))"; Tasks = @($done + $open + $notes) }
         }
         $other = @($all | Where-Object { -not $known.ContainsKey([string]$_.Section) })
         if ($other.Count) { $groups += @{ Title = "Other ($($other.Count))"; Tasks = $other } }
     } else {
         $groups += @{ Title = "Completed ($($rep.Completed.Count))"; Tasks = @($rep.Completed) }
         if (-not $onlyDone.Checked) { $groups += @{ Title = "Open ($($rep.Open.Count))"; Tasks = @($rep.Open) } }
+        if (@($rep.Comments).Count) { $groups += @{ Title = "Comments ($(@($rep.Comments).Count))"; Tasks = @($rep.Comments) } }
     }
     $groups
 }
@@ -2813,6 +2890,7 @@ function Refresh-Report {
             elseif ($row.Status -eq 'Due today') { $item.ForeColor = [System.Drawing.Color]::DarkOrange }
             if ($t.Repeat -and -not $t.Done) { $item.ForeColor = $repeatColor }        # repeating tasks: blue text
             if ($t.Priority -eq 'Critical' -and -not $t.Done) { $item.ForeColor = [System.Drawing.Color]::Black }
+            if ($t.IsComment) { $item.ForeColor = $commentColor; $item.Font = $italicFont }   # comments: italic purple-grey
             [void]$reportList.Items.Add($item)
 
             # Full details: extra grey lines under the task, wrapped to the list width
@@ -2868,6 +2946,11 @@ $BoxEmpty   = [string][char]0x2610                                     # empty b
 
 function Get-ReportLine($t, [string]$indent) {
     $row = Get-ReportRow $t
+    if ($t.IsComment) {                                                # comments: a bullet, no box or dates
+        $line = "$indent$([char]0x2022) $($row.Task)"
+        if ($row.Details) { foreach ($dl in @(Split-WrapText $row.Details 100)) { $line += "`r`n$indent      $dl" } }
+        return $line
+    }
     $rpt = if ($row.Repeats) { " ($($row.Repeats))" } else { '' }       # e.g. "(Daily)" for repeating tasks
     if ($t.Done) {
         $line = "$indent$BoxChecked $($row.Task)$rpt   - $($row.Status)"
@@ -2905,15 +2988,16 @@ function Get-ReportText {
             $block = @(Get-SectionBlock $s)
             $bDone = @($rep.Completed | Where-Object { $block -contains $_.Section })
             $bOpen = @($rep.Open | Where-Object { $block -contains $_.Section })
-            if (-not ($bDone.Count + $bOpen.Count)) { continue }      # nothing here or in its subsections
+            $bNotes = @($rep.Comments | Where-Object { $block -contains $_.Section })
+            if (-not ($bDone.Count + $bOpen.Count + $bNotes.Count)) { continue }      # nothing here or in its subsections
             $indent = '    ' * (Get-SectionDepth $s)
             if (-not (Get-SectionParent $s)) { [void]$sb.AppendLine('') }
             [void]$sb.AppendLine("$indent$((Get-SectionLeaf $s).ToUpper())  ($(Get-CountText $bDone.Count $bOpen.Count))")
-            foreach ($t in @($rep.Completed | Where-Object { $_.Section -eq $s }) + @($rep.Open | Where-Object { $_.Section -eq $s })) {
+            foreach ($t in @($rep.Completed | Where-Object { $_.Section -eq $s }) + @($rep.Open | Where-Object { $_.Section -eq $s }) + @($rep.Comments | Where-Object { $_.Section -eq $s })) {
                 if ($t) { [void]$sb.AppendLine((Get-ReportLine $t "$indent  ")) }
             }
         }
-        if (-not ($rep.Completed.Count + $rep.Open.Count)) { [void]$sb.AppendLine(''); [void]$sb.AppendLine('(no tasks in this period)') }
+        if (-not ($rep.Completed.Count + $rep.Open.Count + @($rep.Comments).Count)) { [void]$sb.AppendLine(''); [void]$sb.AppendLine('(no tasks in this period)') }
     } else {
         foreach ($g in @(Get-ReportGroups $rep)) {
             [void]$sb.AppendLine('')
@@ -2966,7 +3050,7 @@ function Export-Report {
                 $rows += [pscustomobject][ordered]@{
                     'Top section' = $parts[0]
                     Subsection    = $(if ($parts.Count -gt 1) { ($parts[1..($parts.Count - 1)]) -join ' > ' } else { '' })
-                    Group         = $(if ($t.Done) { 'Completed' } else { 'Open' })
+                    Group         = $(if ($t.IsComment) { 'Comment' } elseif ($t.Done) { 'Completed' } else { 'Open' })
                     Task = $row.Task; Repeats = $row.Repeats; Project = $row.Project; Priority = $row.Priority; Due = $row.Due
                     Status = $row.Status; Added = $row.Added; Details = $row.Details
                 }
@@ -2975,6 +3059,7 @@ function Export-Report {
     } else {
         foreach ($t in $rep.Completed) { $rows += (Get-ReportRow $t | Select-Object @{ n = 'Group'; e = { 'Completed' } }, *) }
         foreach ($t in $rep.Open)      { $rows += (Get-ReportRow $t | Select-Object @{ n = 'Group'; e = { 'Open' } }, *) }
+        foreach ($t in @($rep.Comments)) { $rows += (Get-ReportRow $t | Select-Object @{ n = 'Group'; e = { 'Comment' } }, *) }
     }
     # Questions go at the end, using the same columns as the task rows
     $qs = @($rep.QAnswered) + @($rep.QOpen)
@@ -3220,7 +3305,8 @@ function Get-OpenProjects($w) {
 }
 
 function Show-NewWeekPrompt([string]$cur, [string]$prev, $tasks, $projects, $questions = @()) {
-    $active  = @($tasks | Where-Object { -not (Test-Snoozed $_) }).Count
+    $active  = @($tasks | Where-Object { -not (Test-Snoozed $_) -and -not $_.IsComment }).Count
+    $notes   = @($tasks | Where-Object { $_.IsComment }).Count
     $snoozed = @($tasks | Where-Object { Test-Snoozed $_ }).Count
     $weeksAgo = [int](([datetime]$cur - [datetime]$prev).TotalDays / 7)
 
@@ -3240,6 +3326,7 @@ function Show-NewWeekPrompt([string]$cur, [string]$prev, $tasks, $projects, $que
     $lines += ''
     if ($active)          { $lines += "    -  $active active task(s)" }
     if ($snoozed)         { $lines += "    -  $snoozed snoozed task(s)" }
+    if ($notes)           { $lines += "    -  $notes comment(s)" }
     if ($projects.Count)  { $lines += "    -  $($projects.Count) project(s)" }
     if (@($questions).Count) { $lines += "    -  $(@($questions).Count) unanswered question(s)" }
     $lines += ''
@@ -3580,6 +3667,15 @@ function Set-DetailLabels($t) {
         Layout-Details
         return
     }
+    if ($t.IsComment) {                                                # a comment: just where it is and when it was added
+        $detTitle.Text = [string]$t.Title
+        $bits = @('Comment', "Section: $($t.Section)")
+        if ($t.Created) { $bits += 'Added: ' + ([datetime]$t.Created).ToString('M/d/yyyy') }
+        $detInfo.Text = $bits -join "`n"
+        $detNotesLbl.Text = 'Details'
+        Layout-Details
+        return
+    }
     $detNotesLbl.Text = 'Details'
     $repeatText = if ($t.Repeat) { "Repeats: $($t.Repeat)" } else { $null }
     $detTitle.Text = [string]$t.Title
@@ -3680,7 +3776,7 @@ $detNotes.Add_Leave({ Save-Notes })
 #  and let the person add it anyway, jump to the existing one, or cancel.
 # ---------------------------------------------------------------------
 function Confirm-NewTask([string]$title) {
-    $existing = @($script:Tasks | Where-Object { -not $_.Done -and ([string]$_.Title).Trim() -ieq $title })
+    $existing = @($script:Tasks | Where-Object { -not $_.Done -and -not $_.IsComment -and ([string]$_.Title).Trim() -ieq $title })
     if (-not $existing.Count) { return $true }
     $t = $existing[0]
 
@@ -3733,8 +3829,22 @@ function Confirm-NewTask([string]$title) {
 $addBtn.Add_Click({
     $title = $titleBox.Text.Trim()
     if (-not $title) { $titleBox.Focus(); return }
-    if (-not (Confirm-NewTask $title)) { return }
     $section = if ($sectionBox.SelectedItem) { [string]$sectionBox.SelectedItem } else { [string]$script:Sections[0] }
+    if ($commentChk.Checked) {                                         # a comment: just text in a section
+        [void]$script:Tasks.Add([pscustomobject]@{
+            Id = [guid]::NewGuid().ToString(); Title = $title; Section = $section; IsComment = $true
+            Priority = $null; Due = $null; Done = $false; DoneDate = $null; SnoozeUntil = $null; Notes = ''
+            ProjectId = $null; Repeat = $null; NextId = $null; AutoSnooze = $false; Created = (Get-Date).ToString('yyyy-MM-dd')
+        })
+        Expand-SectionPath $section
+        if (-not $showComments.Checked) { $showComments.Checked = $true }
+        Save-Data
+        $titleBox.Clear()
+        if ($tabs.SelectedTab -ne $mainTab) { $tabs.SelectedTab = $mainTab }
+        Request-Refresh; $titleBox.Focus()
+        return
+    }
+    if (-not (Confirm-NewTask $title)) { return }
     $due = if ($duePicker.Checked) { $duePicker.Value.ToString('yyyy-MM-dd') } else { $null }
     [void]$script:Tasks.Add([pscustomobject]@{
         Id          = [guid]::NewGuid().ToString()
@@ -3766,6 +3876,7 @@ $unsnoozeBtn.Add_Click({ Unsnooze-Selected })
 $delBtn.Add_Click({ if ($tabs.SelectedTab -eq $questionTab) { Remove-Questions } else { Remove-Selected } })
 $showDone.Add_CheckedChanged({ Request-Refresh })
 $showSnoozed.Add_CheckedChanged({ Request-Refresh })
+$showComments.Add_CheckedChanged({ Request-Refresh })
 $search.Add_TextChanged({ Request-Refresh })
 $groupBox.Add_SelectedIndexChanged({
     if ($script:GroupBy -ne [string]$groupBox.SelectedItem) {
@@ -3782,6 +3893,7 @@ $periodBox.Add_SelectedIndexChanged({ Refresh-Report })
 $onlyDone.Add_CheckedChanged({ Refresh-Report })
 $reportGroupBox.Add_SelectedIndexChanged({ Refresh-Report })
 $reportDetailsBox.Add_SelectedIndexChanged({ Refresh-Report })
+$repShowComments.Add_CheckedChanged({ Refresh-Report })
 # Re-wrap full details shortly after the report is resized
 $reportWrapTimer = New-Object System.Windows.Forms.Timer
 $reportWrapTimer.Interval = 300
