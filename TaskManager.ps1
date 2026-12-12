@@ -1,5 +1,5 @@
 <#
-  TaskManager.ps1  (Task Manager v1.4) - a no-install task manager GUI for Windows PowerShell 5.1 / PowerShell 7 on Windows.
+  TaskManager.ps1  (Task Manager v1.5) - a no-install task manager GUI for Windows PowerShell 5.1 / PowerShell 7 on Windows.
   Uses only built-in .NET WinForms. Tasks are saved to $HOME\TaskManager.json. An older $HOME\PSTasks.json is copied over
   automatically the first time (the old file is left in place as a backup).
 
@@ -77,7 +77,7 @@ if (-not $owned) {
 }
 
 $AppName          = 'Task Manager'
-$AppVersion       = '1.4'                                 # shown in the window title
+$AppVersion       = '1.5'                                 # shown in the window title
 $AppTitle         = "$AppName v$AppVersion"
 $DataFile         = Join-Path $HOME 'TaskManager.json'
 $OldDataFile      = Join-Path $HOME 'PSTasks.json'          # name used by earlier versions
@@ -2757,7 +2757,9 @@ function Get-Report {
     if (-not $onlyDone.Checked) {
         $open = @(Sort-Tasks @($pool | Where-Object {
             -not $_.Done -and -not $_.IsComment -and -not $_.Missed -and (Test-Match $_) -and (
-                (Test-InRange $_.Created $r) -or (Test-InRange $_.Due $r) -or ($_.Due -and [datetime]$_.Due -lt $today))
+                (Test-InRange $_.Created $r) -or (Test-InRange $_.Due $r) -or ($_.Due -and [datetime]$_.Due -lt $today) -or
+                # still snoozed (however long ago): shown in any period that includes today
+                ((Test-Snoozed $_) -and -not $_.AutoSnooze -and $r.Start -le $today -and $r.End -ge $today))
         }))
     }
     # Questions: answered during the period, plus (unless "Only show completed") those still open
@@ -2896,7 +2898,7 @@ function Refresh-Report {
     $rangeText = if ($r.Start -eq $r.End) { $r.Start.ToString('dddd M/d/yyyy') } else { $r.Start.ToString('ddd M/d/yyyy') + '  to  ' + $r.End.ToString('ddd M/d/yyyy') }
     $counts = "$($rep.Completed.Count) completed"
     if (-not $onlyDone.Checked) { $counts += "   |   $($rep.Open.Count) open ($overdue overdue)" }
-    $note = if ($onlyDone.Checked) { 'Showing tasks completed in this period.' } else { 'Open = not done yet, and added or due in this period, or overdue.' }
+    $note = if ($onlyDone.Checked) { 'Showing tasks completed in this period.' } else { 'Open = not done yet, and added or due in this period, overdue, or still snoozed.' }
     if (@($rep.QAnswered).Count + @($rep.QOpen).Count) { $counts += "   |   Questions: $(Get-QuestionCountText $rep)" }
     $leaveDays = Get-ReportLeaveDays $rep
     if ($leaveDays) { $counts = "On leave: $(Format-LeaveDays $leaveDays)   |   " + $counts }
