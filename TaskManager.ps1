@@ -1,5 +1,5 @@
 <#
-  TaskManager.ps1  (Task Manager v1.11)
+  TaskManager.ps1  (Task Manager v1.12)
   A task manager for Windows written in PowerShell. It needs no installs and no admin rights: it only uses
   the Windows Forms library built into Windows. Runs in Windows PowerShell 5.1 and PowerShell 7 on Windows.
 
@@ -114,7 +114,7 @@ if (-not $owned) {
 }
 
 $AppName          = 'Task Manager'
-$AppVersion       = '1.11'                                 # shown in the window title
+$AppVersion       = '1.12'                                 # shown in the window title
 $AppTitle         = "$AppName v$AppVersion"
 $DataFile         = Join-Path $HOME 'TaskManager.json'
 $OldDataFile      = Join-Path $HOME 'PSTasks.json'          # name used by earlier versions
@@ -1229,6 +1229,8 @@ $tabs.Add_SelectedIndexChanged({ Update-Nav; Update-BottomBar })
 # Bottom bar: only show the controls that do something on the current page
 function Update-BottomBar {
     $page = $tabs.SelectedTab
+    # The top "add a task" bar only belongs to the Tasks page; the other pages have their own controls
+    $top.Visible = [object]::ReferenceEquals($page, $mainTab)
     $noBar = [object]::ReferenceEquals($page, $leaveTab) -or [object]::ReferenceEquals($page, $settingsTab)
     $bottom.Visible = -not $noBar
     if ($noBar) { return }
@@ -2862,6 +2864,7 @@ function Add-TaskToSelectedProject {
     if ($p.Status -eq 'Completed') { $statusLabel.Text = 'That project is completed. Set it back to Active to add tasks.'; return }
     $i = [array]::IndexOf($script:ProjectComboIds, $p.Id)
     if ($i -gt 0) { $projectBox.SelectedIndex = $i }
+    $tabs.SelectedTab = $mainTab                                       # the add bar lives on the Tasks page
     $titleBox.Focus()
     $statusLabel.Text = "Type the task and press Enter. It will be added to '$($p.Name)'."
 }
