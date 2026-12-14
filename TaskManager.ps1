@@ -1,62 +1,97 @@
 <#
-  TaskManager.ps1  (Task Manager v1.10) - a no-install task manager GUI for Windows PowerShell 5.1 / PowerShell 7 on Windows.
-  Uses only built-in .NET WinForms. Tasks are saved to $HOME\TaskManager.json. An older $HOME\PSTasks.json is copied over
-  automatically the first time (the old file is left in place as a backup).
+  TaskManager.ps1  (Task Manager v1.11)
+  A task manager for Windows written in PowerShell. It needs no installs and no admin rights: it only uses
+  the Windows Forms library built into Windows. Runs in Windows PowerShell 5.1 and PowerShell 7 on Windows.
 
-  Run:  powershell -ExecutionPolicy Bypass -WindowStyle Hidden -File .\TaskManager.ps1
-  Or paste the whole script into a PowerShell window.
+  Run:   powershell -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File .\TaskManager.ps1
+         (or paste the whole script into a PowerShell window)
+  Data:  everything is saved to $HOME\TaskManager.json. Older files (PSTasks.json, and the format used before
+         weeks were added) are converted automatically, and a backup copy is kept.
 
-  Tasks tab : tasks in collapsible sections (click a header to collapse/expand).
-              Group by your own sections, or by due date.
-              Rename, add, reorder or delete sections with the Sections... button, or right-click a section header.
-              Sections can have subsections (and those can have their own); they show indented under their parent
-              and collapse with it.
-  Projects  : create projects (status, due date, notes) and link tasks to them with the Project box when adding,
-              or right-click a task > Project. The tab shows each project's progress and its tasks.
-  Reports   : completed and open tasks for Today / This week / Last week / This month / Last month / This year, with an
-              "Only show completed" option. Group by Sections (default: sections and subsections, each with
-              its completed and open tasks) or by Completed / Open. Details: Don't show / Partial (default) / Full.
-              Copy the report as text or export it to CSV; both follow these choices.
-  Snoozed   : snoozed tasks wait here and come back automatically (with a notification) when the time is up.
-  Moving    : click the up/down arrows on a task (or Ctrl+Up / Ctrl+Down) to move it to the previous/next section.
-              Right-click an arrow to pick any section above/below and jump straight there.
-              Sections (with their subsections) can be moved into another section: right-click a section
-              heading > Move into, or use Sections... > Move into.
-  Details   : select a task to see and type its details in the pane on the right (saved automatically).
-              A grey preview of the details shows after each task's title (cut off before the next column);
-              hover over a task to see more. Search looks in details too.
-  Comments  : tick "Comment" next to Add to put a note in a section instead of a task (no priority, due date,
-              project, repeat or status). Show/hide them with "Comments" in the bottom bar (on by default);
-              reports show them too ("Show comments", on by default).
-  Priority  : Critical, High, Normal, Low. Critical tasks are bold on light red, High tasks bold on light amber.
-  Tasks tab : empty sections collapse automatically (click to peek inside). "Show completed" keeps done tasks
-              in their own section (crossed out, at the bottom). "Show snoozed" (off by default) shows snoozed
-              tasks in their sections too.
-  Briefing  : a window listing open Critical and High tasks appears when the app starts and every day at a set
-              time (default 6:00 AM). Turn it on/off and change the time on the Settings tab.
-  Weeks     : each week (Sunday-Saturday) keeps its own sections, projects and tasks. A task shows in the
-              weeks from when it was added to the week it was finished (not after). Use the arrows at the top
-              of the sidebar to look at other weeks. When a new week starts you're asked whether to bring the
-              most recent week's active and snoozed tasks and open projects over (Yes is the default).
-              Reports and project progress look across all weeks.
-  Look      : navy sidebar on the left switches between Tasks, Projects, Snoozed, Reports and Settings
-              (Ctrl+Tab also works).
-  On Leave  : record leave for each weekday (Working / AM / PM / All day, with a note), or click All week.
-              Reports start with an ON LEAVE section.
-  Questions : a page for questions (with who to ask). Select one to write its answer in the pane on the right;
-              Space or Done marks it answered. Unanswered questions carry into a new week. Reports end with a
-              Questions section.
-  Repeating : pick Daily / Weekdays / Weekly / Every 2 weeks / Monthly / Yearly in the Repeat box when adding
-              (or right-click a task > Repeat). Marking it done adds the next one with the next due date;
-              un-ticking it takes that next one back if it hasn't been touched. The next one stays out of sight
-              (listed as Upcoming on the Snoozed page) until its period starts: Daily/Weekdays on its day,
-              Weekly on the Sunday of its week, Monthly on the 1st, Yearly on Jan 1.
-              If a repeating task isn't done by the end of its period, it becomes "Missed" (can't be completed;
-              shown with completed ones) and the current period's instance replaces it.
+  =====================================================================================================
+  WHAT IT DOES (for people using it)
+  =====================================================================================================
+  Sidebar   : navy panel on the left. A week selector at the top (arrows go back/forward a week), then the
+              pages: Tasks, Projects, Questions, On Leave, Snoozed, Reports and Settings (Ctrl+Tab works too).
+  Tasks     : tasks live in collapsible sections and subsections (click a heading to collapse it; empty ones
+              collapse by themselves). Priorities: Critical (red), High (amber), Normal, Low. Tasks can have
+              a due date, a project, a repeat, and details (typed in the pane on the right, saved as you type).
+              Up/down arrows on each row move a task to the previous/next section; right-click an arrow to jump
+              to any section. "Show:" Completed / Snoozed / Comments controls what the page lists.
+  Comments  : tick "Comment" next to Add to put a note in a section (no priority, due date or status).
+  Snooze    : hide a task until later (an hour, tomorrow morning, next Monday, a week, a month, or a date).
+              Snoozed tasks wait on the Snoozed page and come back with a notification.
+  Repeating : Daily / Weekdays / Weekly / Every 2 weeks / Monthly / Yearly. Finishing one creates the next,
+              which stays hidden ("Upcoming") until its day/week/month starts. If a repeat isn't done by the
+              end of its period it becomes "Missed" and the current period's copy replaces it.
+  Weeks     : each week (Sunday-Saturday) keeps its own sections, projects, tasks, questions and leave. A task
+              shows in the weeks from when it was added to the week it was finished. When a new week starts
+              the app offers to carry unfinished work over (Yes is the default).
+  Projects  : projects with a status, due date and notes; tasks link to them. Shows progress across weeks.
+  Questions : questions with "who to ask"; the answer is typed in the pane on the right. Writing an answer
+              marks the question answered.
+  On Leave  : Working / AM / PM / All day for each weekday, with a note. "All week" fills Monday-Friday.
+  Reports   : Today, This week, Last week, This month, Last month or This year. Grouped by section (default)
+              or Completed / Open; On leave comes first and Questions last. Details: Don't show / Partial /
+              Full (default). Copy report (formatted for Outlook/Word/Teams, plain text for Notepad) or
+              Export CSV.
+  Briefing  : a window listing open Critical and High tasks at startup and every day at a set time (6 AM).
+  Settings  : briefing on/off and time, what double-click does, and the snooze "morning" time.
   Editing   : right-click any task, comment, question or project > "View / edit all details..." to change
               every field, including the dates it was added, completed, answered or snoozed until.
-  Shortcuts : Enter = add task, Space = done/undo, S = snooze menu, F2 / double-click = edit title, Delete = delete.
-              Right-click any task for all options (snooze, move to section, priority, due date...).
+  Shortcuts : Enter = add, Space = done/undo, S = snooze menu, F2 = rename, Delete = delete,
+              Ctrl+Up / Ctrl+Down = move to previous/next section. Right-click for everything else.
+
+  =====================================================================================================
+  HOW THE CODE IS ORGANISED (for people reading or changing it)
+  =====================================================================================================
+  The script runs from top to bottom: it defines settings and helper functions, builds the window and its
+  controls, wires up events, loads the data, and finally calls $form.ShowDialog(), which runs the app until
+  the window closes. The main parts, in order:
+
+    1. Single-instance check  - a named mutex makes sure only one copy runs (two copies would overwrite each
+                                other's saves).
+    2. Data                   - Load-Data / Save-Data and the record "repair" functions. See DATA MODEL below.
+    3. Window and theme       - the form, the top "add" bar, the bottom action bar, colours and button styles.
+    4. Pages                  - one TabPage per page (Tasks, Projects, Questions, On Leave, Snoozed, Reports,
+                                Settings). The tab strip itself is hidden; the sidebar switches pages.
+    5. Lists and drawing      - New-TaskRow builds a row; Draw-TaskSubItem custom-draws it (details preview,
+                                repeat tag, priority highlight).
+    6. Actions                - Toggle-Done, Snooze-Selected, Remove-Selected, Move-TaskSection, ... They act on
+                                Get-SelectedTasks, which knows which list belongs to the page on screen.
+    7. Feature areas          - sections, menus, projects, reports, briefing, new week, questions, leave, the
+                                "all details" editor. Each starts with a banner comment.
+    8. Events and start-up    - button/timer handlers, then Load-Data, Use-Week and $form.ShowDialog().
+
+  DATA MODEL
+    $script:Weeks      hashtable: week key (that week's Sunday, "yyyy-MM-dd") -> @{ Sections; Projects; Tasks;
+                       Questions; Leave }. Every week holds its own copies; carrying work into a new week copies
+                       the records (same Id), so older weeks keep a record of how things were.
+    $script:Tasks, $script:Sections, $script:Projects, $script:Questions, $script:Leave
+                       always point at the lists of the week ON SCREEN (see Use-Week). Most code uses these.
+    Task fields        Id, Title, Section, Priority, Due, Done, DoneDate, SnoozeUntil, AutoSnooze (an upcoming
+                       repeat), Created, Notes (the details), ProjectId, Repeat, NextId (the next repeat's Id),
+                       IsComment, Missed, MissedDate. Dates are strings: "yyyy-MM-dd" (or with time for snooze).
+    Sections           a flat, ordered list of paths. Subsections are written "Parent > Child" using the
+                       character in $Sep, so a section's children are the entries that start with its path.
+    Reports            look across all weeks with Get-TaskPool (latest copy of each task by Id).
+    $script:Settings   briefing, double-click and snooze settings, saved in the same file.
+
+  REFRESHING THE SCREEN
+    Changes call Save-Data and then Request-Refresh, which rebuilds every page a moment later on a timer
+    (Refresh-All). Rebuilding later, not straight away, matters: a click handler must not dispose the very
+    control it is running on.
+
+  POWERSHELL / WINFORMS THINGS TO KNOW
+    - Event handlers are script blocks. Inside them $this is the control and $_ is the event arguments.
+      Inside a "switch" statement $_ becomes the value being switched on, so copy the event first ($e = $_).
+    - Windows PowerShell 5.1 has no .Count on a single object, so wrap results in @(...) before counting.
+    - Docking: controls added LATER dock FIRST. Add the Fill control first, then the Top/Bottom/Left ones.
+    - Records made while the app runs must have every field (Repair-Task fills them in); use Set-Field to set
+      a field that an older record might not have.
+    - The file is kept to plain ASCII so Windows PowerShell 5.1 reads it correctly; special characters
+      (arrows, check boxes) are written as [char]0x.... codes.
+    - $AppVersion near the top is the version shown in the window title.
 #>
 
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing, Microsoft.VisualBasic
@@ -79,7 +114,7 @@ if (-not $owned) {
 }
 
 $AppName          = 'Task Manager'
-$AppVersion       = '1.10'                                 # shown in the window title
+$AppVersion       = '1.11'                                 # shown in the window title
 $AppTitle         = "$AppName v$AppVersion"
 $DataFile         = Join-Path $HOME 'TaskManager.json'
 $OldDataFile      = Join-Path $HOME 'PSTasks.json'          # name used by earlier versions
@@ -118,6 +153,7 @@ function Set-Field($obj, [string]$name, $value) {
     else { $obj | Add-Member -NotePropertyName $name -NotePropertyValue $value }
 }
 
+# Fills in any missing fields on a task loaded from the file (older versions had fewer) and tidies their values
 function Repair-Task($t) {
     foreach ($p in 'Id', 'Section', 'Priority', 'Due', 'Done', 'DoneDate', 'SnoozeUntil', 'Created', 'Notes', 'ProjectId', 'Repeat', 'NextId', 'AutoSnooze', 'IsComment', 'Missed', 'MissedDate') {
         if ($t.PSObject.Properties.Name -notcontains $p) { $t | Add-Member -NotePropertyName $p -NotePropertyValue $null }
@@ -136,6 +172,7 @@ function Repair-Task($t) {
     $t
 }
 
+# Fills in any missing fields on a project loaded from the file
 function Repair-Project($p) {
     foreach ($n in 'Id', 'Name', 'Status', 'Due', 'Notes', 'Created') {
         if ($p.PSObject.Properties.Name -notcontains $n) { $p | Add-Member -NotePropertyName $n -NotePropertyValue $null }
@@ -152,9 +189,12 @@ function Repair-Project($p) {
 #  $script:Tasks / $script:Sections / $script:Projects always point at the week being viewed.
 # =====================================================================
 function Get-WeekStart([datetime]$d) { $d.Date.AddDays(-[int]$d.DayOfWeek) }          # the Sunday of that week
+# The key used to store a week: its Sunday as yyyy-MM-dd
 function Get-WeekKey([datetime]$d)   { (Get-WeekStart $d).ToString('yyyy-MM-dd') }
+# The key of the real current week (not the week on screen)
 function Get-ThisWeekKey             { Get-WeekKey (Get-Date) }
 
+# A week key as readable dates, e.g. "Dec 6 - 12, 2026"
 function Format-WeekRange([string]$key) {
     $s = [datetime]$key; $e = $s.AddDays(6)
     if ($s.Month -eq $e.Month) { $s.ToString('MMM d') + ' - ' + $e.ToString('d, yyyy') }
@@ -162,6 +202,7 @@ function Format-WeekRange([string]$key) {
     else { $s.ToString('MMM d, yyyy') + ' - ' + $e.ToString('MMM d, yyyy') }
 }
 
+# An empty week: its own sections, projects, tasks, questions and leave
 function New-WeekData {
     @{
         Sections = New-Object System.Collections.ArrayList
@@ -175,6 +216,7 @@ function New-WeekData {
 # Work in a week (tasks, projects, questions). Leave on its own doesn't count, so planning leave
 # for a future week doesn't stop the new-week prompt from offering last week's work.
 function Test-WeekHasData($w) { $w -and ($w.Tasks.Count -or $w.Projects.Count -or $w.Questions.Count) }
+# True if any day in the week has leave or a leave note
 function Test-WeekHasLeave($w) { $w -and @($w.Leave.Values | Where-Object { $_.Part -or $_.Note }).Count }
 
 # A question: Title = the question, Notes = the answer (so search and previews work like tasks)
@@ -247,12 +289,14 @@ function Get-CurrentWeekTasks {
     if ($script:Weeks.ContainsKey($k)) { @($script:Weeks[$k].Tasks) } else { @() }
 }
 
+# Makes an independent copy of a task/project/question (used when carrying work into a new week)
 function Copy-Record($o) {
     $h = [ordered]@{}
     foreach ($p in $o.PSObject.Properties) { $h[$p.Name] = $p.Value }
     [pscustomobject]$h
 }
 
+# Reads TaskManager.json (or older formats) into $script:Weeks, applying one-time fixes for older data
 function Load-Data {
     $script:Weeks = @{}; $script:Collapsed = @{}
     $data = $null
@@ -340,6 +384,7 @@ function Load-Data {
     }
 }
 
+# Writes everything to TaskManager.json safely (temporary file first, then swapped in)
 function Save-Data {
     $weeks = [ordered]@{}
     $thisWeek = Get-ThisWeekKey
@@ -372,6 +417,7 @@ function Save-Data {
     }
 }
 
+# A task's state for display: Done, Missed, Overdue, Due today or Open
 function Get-TaskStatus($t) {
     if ($t.Done) { return 'Done' }
     if ($t.Missed) { return 'Missed' }
@@ -383,6 +429,7 @@ function Get-TaskStatus($t) {
     'Open'
 }
 
+# Which group a task falls in when the Tasks page is grouped by due date
 function Get-DueBucket($t) {
     if (-not $t.Due) { return 'No due date' }
     $d = [datetime]$t.Due; $today = (Get-Date).Date
@@ -392,14 +439,17 @@ function Get-DueBucket($t) {
     else { 'Later' }
 }
 
+# True if the task is snoozed (has a snooze time and is not done)
 function Test-Snoozed($t) { ([bool]$t.SnoozeUntil) -and (-not $t.Done) }
 
+# True if the task/question matches the search box (title or details)
 function Test-Match($t) {
     $q = $search.Text.Trim()
     (-not $q) -or ([string]$t.Title).IndexOf($q, [StringComparison]::OrdinalIgnoreCase) -ge 0 -or
                   ([string]$t.Notes).IndexOf($q, [StringComparison]::OrdinalIgnoreCase) -ge 0
 }
 
+# The text shown in the Task column
 function Get-RowTitle($t) { [string]$t.Title }
 
 # One-line summary of a task's details: non-empty lines joined with " / "
@@ -410,12 +460,14 @@ function Get-InlineDetails($t) {
     $s
 }
 
+# A short preview of the details, used as the hover tooltip
 function Get-NotePreview($t) {
     $n = ([string]$t.Notes).Trim()
     if ($n.Length -gt 300) { $n = $n.Substring(0, 297) + '...' }
     $n
 }
 
+# Standard task order: earliest due first, then by priority, then by title
 function Sort-Tasks($items) {
     $rank = @{ Critical = 0; High = 1; Normal = 2; Low = 3 }
     $items | Sort-Object @{ Expression = { if ($_.Due) { [datetime]$_.Due } else { [datetime]::MaxValue } } },
@@ -447,6 +499,7 @@ $tray.Text    = $AppTitle
 $tray.Visible = $true
 $tray.Add_DoubleClick({ $form.WindowState = 'Normal'; $form.Activate() })
 
+# Shows a Windows notification from the tray icon
 function Show-Notice([string]$title, [string]$text) {
     if (-not $text) { return }
     if ($text.Length -gt 250) { $text = $text.Substring(0, 247) + '...' }
@@ -459,6 +512,7 @@ function Show-Notice([string]$title, [string]$text) {
 $refreshTimer = New-Object System.Windows.Forms.Timer
 $refreshTimer.Interval = 15
 $refreshTimer.Add_Tick({ $refreshTimer.Stop(); Refresh-All })
+# Asks for the whole screen to be rebuilt a moment later (safe to call from inside any event)
 function Request-Refresh { $refreshTimer.Stop(); $refreshTimer.Start() }
 
 # =====================================================================
@@ -480,6 +534,7 @@ $subAccent  = [System.Drawing.Color]::FromArgb(147, 197, 253)
 $emptyAccent = [System.Drawing.Color]::FromArgb(203, 213, 225)
 $secText    = [System.Drawing.Color]::FromArgb(30, 41, 59)
 
+# Gives a button the app's flat look (-Primary = navy with white text)
 function Set-FlatButton($b, [switch]$Primary) {
     $b.FlatStyle = 'Flat'; $b.UseVisualStyleBackColor = $false; $b.Height = 28
     $b.Cursor = [System.Windows.Forms.Cursors]::Hand
@@ -562,6 +617,7 @@ $bottom.Dock = 'Bottom'; $bottom.Height = 44; $bottom.Padding = '10,8,6,0'; $bot
 $bottom.BackColor = [System.Drawing.Color]::White
 Add-EdgeLine $bottom 'Top'
 
+# A flat toolbar button
 function New-BarButton($text, $width) {
     $b = New-Object System.Windows.Forms.Button
     $b.Text = $text; $b.Width = $width
@@ -941,6 +997,7 @@ $tabsHost = New-Object System.Windows.Forms.Panel
 $tabsHost.Dock = 'Fill'; $tabsHost.BackColor = [System.Drawing.Color]::White
 $tabs.Dock = 'None'
 $tabsHost.Controls.Add($tabs)
+# Sizes the hidden-tab TabControl so only its page area shows (the sidebar replaces the tabs)
 function Fit-Tabs {
     $w = $tabsHost.ClientSize.Width; $h = $tabsHost.ClientSize.Height
     if ($w -lt 10 -or $h -lt 10) { return }
@@ -1030,6 +1087,7 @@ function Set-LabelHeight($lbl, [int]$extra, [int]$min) {
     $h = [System.Windows.Forms.TextRenderer]::MeasureText([string]$lbl.Text, $lbl.Font, $size, [System.Windows.Forms.TextFormatFlags]'WordBreak').Height
     $lbl.Height = [Math]::Max($min, $h + $extra)
 }
+# Resizes the title and info labels in the details pane to fit their text
 function Layout-Details {
     Set-LabelHeight $detTitle 6 28
     if ($detInfo.Visible) { Set-LabelHeight $detInfo 10 20 }
@@ -1057,6 +1115,7 @@ $sideTitle.Text = $AppName; $sideTitle.ForeColor = [System.Drawing.Color]::White
 $sideTitle.Font = New-Object System.Drawing.Font('Segoe UI', 14, [System.Drawing.FontStyle]::Bold)
 
 $navFont = New-Object System.Drawing.Font('Segoe UI', 10.5)
+# A sidebar button that switches to one page, with a count drawn on the right
 function New-NavButton([string]$text, $page, [string]$dock = 'Top') {
     $b = New-Object System.Windows.Forms.Button
     $b.Text = $text; $b.Name = $text; $b.Tag = $page; $b.Dock = $dock; $b.Height = 42
@@ -1083,6 +1142,7 @@ function New-NavButton([string]$text, $page, [string]$dock = 'Top') {
     $b
 }
 
+# Highlights the sidebar button of the page on screen
 function Update-Nav {
     foreach ($b in $script:NavButtons) {
         $sel = [object]::ReferenceEquals($tabs.SelectedTab, $b.Tag)
@@ -1103,6 +1163,7 @@ $weekTip   = New-Object System.Windows.Forms.ToolTip
 $weekPanel = New-Object System.Windows.Forms.Panel
 $weekPanel.Dock = 'Top'; $weekPanel.Height = 74; $weekPanel.BackColor = $navBack
 
+# A small arrow button for the week selector
 function New-WeekArrow([string]$glyph, [int]$x) {
     $b = New-Object System.Windows.Forms.Button
     $b.Text = $glyph; $b.Size = New-Object System.Drawing.Size(30, 30); $b.Location = New-Object System.Drawing.Point($x, 4)
@@ -1129,6 +1190,7 @@ $weekSub.TextAlign = 'MiddleCenter'; $weekSub.Font = New-Object System.Drawing.F
 
 $weekPanel.Controls.AddRange(@($weekPrev, $weekLabel, $weekNext, $weekSub))
 
+# Updates the week selector text and the window title for the week on screen
 function Update-WeekNav {
     if (-not $script:ViewWeek) { return }
     $s = [datetime]$script:ViewWeek; $e = $s.AddDays(6)
@@ -1199,6 +1261,7 @@ function Get-ColumnSpec($mode) {
     }
 }
 
+# Adds columns to a list from a column spec (name, width, alignment)
 function Add-Columns($lv, $cols) {
     foreach ($c in $cols) {
         $align = if ($c.Align) { $c.Align } else { 'Left' }
@@ -1206,6 +1269,7 @@ function Add-Columns($lv, $cols) {
     }
 }
 
+# Sets column widths; the first column takes whatever width is left
 function Set-ColumnWidths($lv, $cols, [int]$w) {
     if ($lv.Columns.Count -ne $cols.Count) { return }
     $fixed = 0; for ($i = 1; $i -lt $cols.Count; $i++) { $fixed += $cols[$i].Width }
@@ -1213,6 +1277,7 @@ function Set-ColumnWidths($lv, $cols, [int]$w) {
     for ($i = 1; $i -lt $cols.Count; $i++) { $lv.Columns[$i].Width = $cols[$i].Width }
 }
 
+# Builds one list row for a task: cells, colours and fonts depend on status and priority
 function New-TaskRow($t, [string]$mode) {
     if ($t.IsComment) { return New-CommentRow $t $mode }
     $status  = Get-TaskStatus $t
@@ -1287,6 +1352,7 @@ $repeatColor   = [System.Drawing.Color]::FromArgb(37, 99, 235)            # blue
 $selUnfocused  = [System.Drawing.Color]::FromArgb(204, 228, 247)
 $script:Hover  = @{}
 
+# Custom drawing for one cell of a task row (title, repeat tag, grey details preview, highlights)
 function Draw-TaskSubItem($lv, $e) {
     $item = $e.Item; $sub = $e.SubItem; $g = $e.Graphics
 
@@ -1363,6 +1429,7 @@ function Draw-TaskSubItem($lv, $e) {
     [System.Windows.Forms.TextRenderer]::DrawText($g, $details, $form.Font, $detailsRect, $dColor, $flags)
 }
 
+# Switches a task list to custom drawing (see Draw-TaskSubItem)
 function Enable-DetailsDraw($lv) {
     $lv.OwnerDraw = $true
     try {   # smoother redraws
@@ -1390,6 +1457,7 @@ function Enable-DetailsDraw($lv) {
 # A comment row: italic purple-grey text, no priority / due / status
 $commentColor = [System.Drawing.Color]::FromArgb(92, 80, 140)
 $italicFont   = New-Object System.Drawing.Font($form.Font, [System.Drawing.FontStyle]::Italic)
+# Builds one list row for a comment (italic, no priority/due/status)
 function New-CommentRow($t, [string]$mode) {
     switch ($mode) {
         'Snoozed'  { $cells = @($t.Section, '', '') }
@@ -1413,6 +1481,7 @@ function New-CommentRow($t, [string]$mode) {
     $item
 }
 
+# Text of a section heading: arrow, name and count
 function Format-Header([string]$name, [int]$count, [bool]$collapsed) {
     $arrow = if ($collapsed) { [char]0x25B6 } else { [char]0x25BC }
     "$arrow   $name   ($count)"
@@ -1430,6 +1499,7 @@ function Get-SelectedTasks {
     foreach ($l in $lists) { foreach ($i in $l.SelectedItems) { if ($i.Tag -and -not $i.Tag.Kind) { $i.Tag } } }   # tasks only
 }
 
+# Selected tasks, or a hint in the status bar if none are selected
 function Get-SelectionOrHint {
     $sel = @(Get-SelectedTasks)
     if ($sel.Count -eq 0) { $statusLabel.Text = 'Select a task first.' }
@@ -1474,6 +1544,7 @@ function Get-RepeatPeriodStart([string]$repeat, [datetime]$due) {
     $due.Date                                                           # Daily / Weekdays: its own day
 }
 
+# Creates the next copy of a repeating task (-CurrentPeriod: the one for this day/week/month/year)
 function New-NextOccurrence($t, [switch]$CurrentPeriod) {
     if (-not $t.Repeat) { return $null }
     $today = (Get-Date).Date
@@ -1540,6 +1611,7 @@ function Test-FinishedBeforeView($t, [string]$doneProp = 'Done', [string]$datePr
 #  completed any more, and the instance for the current period takes its place.
 # ---------------------------------------------------------------------
 $script:LastRepeatCheck = $null
+# Marks repeating tasks whose period has passed as Missed and creates the current period's copy
 function Update-RepeatingTasks {
     $today = (Get-Date).Date
     $changed = $false
@@ -1556,8 +1628,10 @@ function Update-RepeatingTasks {
     $script:LastRepeatCheck = $today
     if ($changed) { Save-Data; Request-Refresh }
 }
+# Runs Update-RepeatingTasks once a day (called by the 30-second timer)
 function Test-RepeatRollover { if ($script:LastRepeatCheck -ne (Get-Date).Date) { Update-RepeatingTasks } }
 
+# Marks the selected tasks done / not done (making or taking back the next repeat)
 function Toggle-Done {
     $sel = Get-SelectionOrHint; if (-not $sel.Count) { return }
     $missed = @($sel | Where-Object { $_.Missed })
@@ -1592,6 +1666,7 @@ function Toggle-Done {
     }
 }
 
+# Sets how the selected tasks repeat
 function Set-SelectedRepeat([string]$choice) {
     $sel = Get-SelectionOrHint; if (-not $sel.Count) { return }
     $value = if (-not $choice -or $choice -eq 'Does not repeat') { $null } else { $choice }
@@ -1602,6 +1677,7 @@ function Set-SelectedRepeat([string]$choice) {
     Save-Data; Request-Refresh
 }
 
+# Turns a snooze choice ("1h", "tomorrow", "pick"...) into a date and time
 function Get-SnoozeTime([string]$opt) {
     $now = Get-Date
     switch ($opt) {
@@ -1623,6 +1699,7 @@ function Get-SnoozeTime([string]$opt) {
     $null
 }
 
+# Snoozes the selected tasks
 function Snooze-Selected([string]$opt) {
     $sel = Get-SelectionOrHint; if (-not $sel.Count) { return }
     $sel = @($sel | Where-Object { -not $_.IsComment -and -not $_.Missed })   # comments and missed repeats can't be snoozed
@@ -1635,12 +1712,14 @@ function Snooze-Selected([string]$opt) {
     $statusLabel.Text = "Snoozed $($sel.Count) task(s) until $($until.ToString('ddd M/d h:mm tt'))."
 }
 
+# Brings the selected snoozed tasks back now
 function Unsnooze-Selected {
     $sel = Get-SelectionOrHint; if (-not $sel.Count) { return }
     foreach ($t in $sel) { $t.SnoozeUntil = $null; Set-Field $t 'AutoSnooze' $false }
     Save-Data; Request-Refresh
 }
 
+# Deletes the selected tasks (after asking)
 function Remove-Selected {
     $sel = Get-SelectionOrHint; if (-not $sel.Count) { return }
     $answer = [System.Windows.Forms.MessageBox]::Show("Delete $($sel.Count) task(s)?", 'Confirm', 'YesNo', 'Question')
@@ -1654,6 +1733,7 @@ function Remove-Selected {
     Save-Data; Request-Refresh
 }
 
+# Renames the selected task
 function Edit-Selected {
     $sel = Get-SelectionOrHint; if (-not $sel.Count) { return }
     $t = $sel[0]
@@ -1661,6 +1741,7 @@ function Edit-Selected {
     if ($new -and $new.Trim()) { $t.Title = $new.Trim(); Save-Data; Request-Refresh }
 }
 
+# Moves tasks one section up or down (the arrows and Ctrl+Up/Down)
 function Move-TaskSection($tasks, [int]$dir) {
     $tasks = @($tasks | Where-Object { $_ })
     if (-not $tasks.Count) { $statusLabel.Text = 'Select a task first.'; return }
@@ -1692,12 +1773,14 @@ function Get-MoveClick($lv, $pt) {
     if ($pt.X -lt ($b.X + $b.Width / 2)) { -1 } else { 1 }
 }
 
+# Sets one field (e.g. Priority, Section) on all selected tasks
 function Set-SelectedProperty([string]$name, $value) {
     $sel = Get-SelectionOrHint; if (-not $sel.Count) { return }
     foreach ($t in $sel) { $t.$name = $value }
     Save-Data; Request-Refresh
 }
 
+# Asks for and sets the due date of the selected tasks
 function Set-SelectedDue {
     $sel = Get-SelectionOrHint; if (-not $sel.Count) { return }
     $initial = if ($sel[0].Due) { [datetime]$sel[0].Due } else { (Get-Date).Date }
@@ -1708,6 +1791,7 @@ function Set-SelectedDue {
     Save-Data; Request-Refresh
 }
 
+# A small dialog with one date (and optionally time) picker
 function Show-DateDialog {
     param([string]$Title, [datetime]$Initial, [switch]$WithTime, [switch]$AllowNone, [switch]$StartChecked)
     $dlg = New-Object System.Windows.Forms.Form
@@ -1737,6 +1821,7 @@ function Show-DateDialog {
     $result
 }
 
+# Brings back tasks whose snooze time has passed (called every 30 seconds)
 function Wake-Snoozed {
     $now = Get-Date; $woken = @()
     foreach ($t in @(Get-CurrentWeekTasks)) {
@@ -1756,32 +1841,42 @@ function Wake-Snoozed {
 # =====================================================================
 $Sep = ' ' + [char]0x203A + ' '     # joins a section and its subsection, e.g. "Work > Reports" (shown with a small arrow)
 
+# The parent of a section path ("Work > Reports" -> "Work"), or nothing for a top-level section
 function Get-SectionParent([string]$s) { $i = $s.LastIndexOf($Sep); if ($i -lt 0) { $null } else { $s.Substring(0, $i) } }
+# The last part of a section path ("Work > Reports" -> "Reports")
 function Get-SectionLeaf([string]$s)   { $i = $s.LastIndexOf($Sep); if ($i -lt 0) { $s } else { $s.Substring($i + $Sep.Length) } }
+# How deeply a section is nested (0 = top level)
 function Get-SectionDepth([string]$s)  { [regex]::Matches($s, [regex]::Escape($Sep)).Count }
+# A section plus all of its subsections, in order
 function Get-SectionBlock([string]$s)  { @($script:Sections | Where-Object { $_ -eq $s -or $_.StartsWith("$s$Sep") }) }   # a section plus all its subsections
+# True if the section has subsections
 function Test-HasSubsections([string]$s) { @($script:Sections | Where-Object { $_.StartsWith("$s$Sep") }).Count -gt 0 }
 
+# True if any parent of the section is collapsed
 function Test-AncestorCollapsed([string]$s) {
     $p = Get-SectionParent $s
     while ($p) { if ($script:Collapsed["S:$p"]) { return $true }; $p = Get-SectionParent $p }
     $false
 }
 
+# Opens a section and all its parents
 function Expand-SectionPath([string]$s) {
     $p = $s
     while ($p) { $script:Collapsed["S:$p"] = $false; $p = Get-SectionParent $p }
 }
 
+# Replaces the section list of the week on screen
 function Set-SectionOrder($list) {
     $script:Sections.Clear()
     foreach ($s in $list) { [void]$script:Sections.Add([string]$s) }
 }
 
+# A simple message box titled "Sections"
 function Show-SectionMessage([string]$text) {
     [void][System.Windows.Forms.MessageBox]::Show($text, 'Sections', 'OK', 'Information')
 }
 
+# Asks for a section name, rejecting the separator character
 function Read-SectionName([string]$prompt, [string]$title, [string]$default) {
     $name = [Microsoft.VisualBasic.Interaction]::InputBox($prompt, $title, $default)
     if (-not $name -or -not $name.Trim()) { return $null }
@@ -1790,6 +1885,7 @@ function Read-SectionName([string]$prompt, [string]$title, [string]$default) {
     $name
 }
 
+# Refills the Section dropdown in the top bar
 function Refresh-SectionCombo {
     $current = $sectionBox.SelectedItem
     $sectionBox.Items.Clear()
@@ -1851,6 +1947,7 @@ function Rename-Section([string]$old) {
     return $new
 }
 
+# Deletes a section and its subsections; their tasks move to the parent (or first section)
 function Remove-Section([string]$name) {
     $block     = @(Get-SectionBlock $name)
     $remaining = @($script:Sections | Where-Object { $block -notcontains $_ })
@@ -1981,6 +2078,7 @@ function Show-ParentPicker([string]$name) {
     $result
 }
 
+# The Sections... window: rename, add, move, reorder and delete sections
 function Show-SectionManager {
     $dlg = New-Object System.Windows.Forms.Form
     $dlg.Text = 'Sections'; $dlg.FormBorderStyle = 'FixedDialog'; $dlg.StartPosition = 'CenterParent'
@@ -2050,6 +2148,7 @@ function Get-SnoozeMorning {
     try { [timespan]([string]$script:Settings.SnoozeTime) } catch { [timespan]'06:00' }
 }
 
+# Adds the snooze choices to a menu
 function Add-SnoozeItems($items) {
     $at = (Get-Date).Date.Add((Get-SnoozeMorning)).ToString('h:mm tt').Replace(':00', '')   # e.g. "6 AM"
     $opts = [ordered]@{
@@ -2074,6 +2173,7 @@ $rowMenu      = New-Object System.Windows.Forms.ContextMenuStrip
 $miDone       = New-MenuItem 'Done / Undo' { Toggle-Done }
 $miSnooze     = New-MenuItem 'Snooze' $null
 Add-SnoozeItems $miSnooze.DropDownItems
+# Rebuilds the snooze menus (after the snooze time setting changes)
 function Update-SnoozeMenus {
     $snoozeMenu.Items.Clear(); Add-SnoozeItems $snoozeMenu.Items
     $miSnooze.DropDownItems.Clear(); Add-SnoozeItems $miSnooze.DropDownItems
@@ -2098,6 +2198,7 @@ $rowMenu.Items.AddRange(@($miView, $miViewSep, $miDone, $miSnooze, $miUnsnooze, 
 # Right-clicking an up/down arrow: list every section in that direction to jump straight to
 $arrowMenu = New-Object System.Windows.Forms.ContextMenuStrip
 $script:ArrowTasks = @()
+# Right-click on an up/down arrow: a menu of every section above/below to jump to
 function Show-ArrowMenu($lv, $item, [int]$dir, $pt) {
     $t = $item.Tag
     if (-not $t) { return }
@@ -2120,6 +2221,7 @@ function Show-ArrowMenu($lv, $item, [int]$dir, $pt) {
     $arrowMenu.Show($lv, $pt)
 }
 
+# Moves tasks straight to a chosen section
 function Move-TasksToSection($tasks, [string]$section) {
     $tasks = @($tasks | Where-Object { $_ })
     if (-not $tasks.Count -or -not $section) { return }
@@ -2220,6 +2322,7 @@ function Clear-OtherSelections($keep) {
     foreach ($l in $script:MainLists) { if (-not [object]::ReferenceEquals($l, $keep)) { $l.SelectedItems.Clear() } }
 }
 
+# Wires up a task list: right-click menu, double-click, arrows, keyboard shortcuts
 function Connect-ListEvents($lv) {
     $lv.ContextMenuStrip = $rowMenu
     $lv.ShowItemToolTips = $true                              # hover a task to preview its details
@@ -2257,6 +2360,7 @@ function Connect-ListEvents($lv) {
     })
 }
 
+# A borderless task list for one section on the Tasks page
 function New-SectionList($cols) {
     $lv = New-Object System.Windows.Forms.ListView
     $lv.View = 'Details'; $lv.FullRowSelect = $true; $lv.HideSelection = $false
@@ -2281,6 +2385,7 @@ function Scroll-Main([int]$delta) {
     $mainFlow.AutoScrollPosition = New-Object System.Drawing.Point(0, $y)
 }
 
+# Passes the mouse wheel from a list or heading on to the scrolling Tasks page
 function Connect-WheelScroll($ctrl) {
     $ctrl.Add_MouseWheel({
         Scroll-Main $_.Delta
@@ -2293,6 +2398,7 @@ function Connect-WheelScroll($ctrl) {
 #  estimate with display scaling), so the last task isn't cut off.
 # ---------------------------------------------------------------------
 $script:MeasuredRowHeight = 0
+# Sizes each section list to its real row height so the last row is not cut off
 function Fix-ListHeights {
     foreach ($l in $script:MainLists) {
         if (-not $l.Items.Count) { continue }
@@ -2310,6 +2416,7 @@ function Fix-ListHeights {
     }
 }
 
+# True if a section/group is collapsed (Completed is collapsed by default)
 function Test-GroupCollapsed([string]$k) {
     if ($script:Collapsed.ContainsKey($k)) { [bool]$script:Collapsed[$k] } else { $k -eq 'Completed' }
 }
@@ -2328,6 +2435,7 @@ function Test-ShownOnTasksTab($t) {
     $true
 }
 
+# The groups shown on the Tasks page (sections, or due-date buckets) with their tasks and counts
 function Get-Groups {
     $shown  = @($script:Tasks | Where-Object { Test-ShownOnTasksTab $_ })
     $groups = @()
@@ -2367,6 +2475,7 @@ function Get-Groups {
     $groups
 }
 
+# Sets widths of section headings and lists on the Tasks page
 function Resize-Main {
     $w = [Math]::Max(400, $mainFlow.Width - [System.Windows.Forms.SystemInformation]::VerticalScrollBarWidth - 10)
     $cols = @(Get-ColumnSpec $script:GroupBy)
@@ -2379,6 +2488,7 @@ function Resize-Main {
     }
 }
 
+# Rebuilds the Tasks page: one heading + list per section/group
 function Refresh-Main {
     $pos  = $mainFlow.AutoScrollPosition
     $mode = $script:GroupBy
@@ -2493,8 +2603,10 @@ function Refresh-Main {
     }
 }
 
+# Sets column widths on the Snoozed page
 function Resize-Snoozed { Set-ColumnWidths $snoozeList $SnoozeCols ($snoozeList.ClientSize.Width) }
 
+# Rebuilds the Snoozed page
 function Refresh-Snoozed {
     $snoozeList.BeginUpdate()
     $snoozeList.Items.Clear()
@@ -2504,6 +2616,7 @@ function Refresh-Snoozed {
     Resize-Snoozed
 }
 
+# Updates the status bar, page titles and sidebar counts
 function Update-Status {
     $open    = @($script:Tasks | Where-Object { -not $_.Done -and -not $_.IsComment -and -not $_.Missed -and -not (Test-Snoozed $_) })
     $overdue = @($open | Where-Object { (Get-TaskStatus $_) -eq 'Overdue' }).Count
@@ -2550,10 +2663,12 @@ function Get-ProjectState($p) {
     [string]$p.Status
 }
 
+# The project selected on the Projects page
 function Get-SelectedProject {
     if ($projList.SelectedItems.Count) { $projList.SelectedItems[0].Tag } else { $null }
 }
 
+# Refills the Project dropdown in the top bar (completed projects left out)
 function Refresh-ProjectCombo {
     $currentId = if ($projectBox.SelectedIndex -gt 0) { $script:ProjectComboIds[$projectBox.SelectedIndex] } else { $null }
     $projectBox.Items.Clear()
@@ -2567,11 +2682,13 @@ function Refresh-ProjectCombo {
     $projectBox.SelectedIndex = if ($currentId -and $i -gt 0) { $i } else { 0 }
 }
 
+# Sets column widths on the Projects page
 function Resize-Projects {
     Set-ColumnWidths $projList $ProjCols ($projList.ClientSize.Width)
     Set-ColumnWidths $projTaskList $ProjTaskCols ($projTaskList.ClientSize.Width)
 }
 
+# Rebuilds the project list with progress and next due task
 function Refresh-Projects {
     $sel   = Get-SelectedProject
     $selId = if ($script:SelectProjectId) { $script:SelectProjectId } elseif ($sel) { $sel.Id } else { $null }
@@ -2613,6 +2730,7 @@ function Refresh-Projects {
     Refresh-ProjectTasks
 }
 
+# Lists the tasks of the selected project
 function Refresh-ProjectTasks {
     $p = Get-SelectedProject
     $projTaskList.BeginUpdate()
@@ -2632,6 +2750,7 @@ function Refresh-ProjectTasks {
     Resize-Projects
 }
 
+# The New/Edit project window
 function Show-ProjectDialog($p) {
     $dlg = New-Object System.Windows.Forms.Form
     $dlg.Text = if ($p) { 'Edit project' } else { 'New project' }
@@ -2697,6 +2816,7 @@ function Show-ProjectDialog($p) {
     $result
 }
 
+# Creates a project from the project window
 function New-Project {
     $r = Show-ProjectDialog $null
     if (-not $r) { return }
@@ -2710,6 +2830,7 @@ function New-Project {
     Save-Data; Refresh-ProjectCombo; Request-Refresh
 }
 
+# Edits the selected project
 function Edit-Project {
     $p = Get-SelectedProject
     if (-not $p) { $statusLabel.Text = 'Select a project first.'; return }
@@ -2721,6 +2842,7 @@ function Edit-Project {
     Save-Data; Refresh-ProjectCombo; Request-Refresh
 }
 
+# Deletes the selected project (its tasks are kept, just unlinked)
 function Remove-Project {
     $p = Get-SelectedProject
     if (-not $p) { $statusLabel.Text = 'Select a project first.'; return }
@@ -2733,6 +2855,7 @@ function Remove-Project {
     Save-Data; Refresh-ProjectCombo; Request-Refresh
 }
 
+# Points the top bar at the selected project so the next task added goes into it
 function Add-TaskToSelectedProject {
     $p = Get-SelectedProject
     if (-not $p) { $statusLabel.Text = 'Select a project first.'; return }
@@ -2765,6 +2888,7 @@ function Get-ReportRange([string]$period) {
     @{ Name = $period; Start = $s; End = $e }
 }
 
+# True if a date falls inside a report period
 function Test-InRange($value, $r) {
     if (-not $value) { return $false }
     $d = ([datetime]$value).Date
@@ -2833,20 +2957,24 @@ function Get-SnoozedDuringIds($r) {
     $ids
 }
 
+# Total leave days in a report (AM/PM count as half a day)
 function Get-ReportLeaveDays($rep) {
     $n = 0.0
     foreach ($e in @($rep.Leave)) { if ($e.Part -eq 'All day') { $n += 1 } elseif ($e.Part -in 'AM', 'PM') { $n += 0.5 } }
     $n
 }
 
+# "Answered <date>" or "Open"
 function Get-QuestionStatusText($q) {
     if ($q.Answered) { 'Answered ' + $(if ($q.AnsweredDate) { ([datetime]$q.AnsweredDate).ToString('ddd M/d') } else { '' }) } else { 'Open' }
 }
 
+# "N answered, M open" for the report
 function Get-QuestionCountText($rep) {
     if ($onlyDone.Checked) { "$($rep.QAnswered.Count) answered" } else { "$($rep.QAnswered.Count) answered, $($rep.QOpen.Count) open" }
 }
 
+# Status text for a task in reports (completed date, snoozed until, upcoming, overdue...)
 function Get-ReportStatus($t) {
     if ($t.IsComment) { return 'Comment' }
     if ($t.Done) { return 'Completed ' + $(if ($t.DoneDate) { ([datetime]$t.DoneDate).ToString('ddd M/d') } else { '' }) }
@@ -2859,6 +2987,7 @@ function Get-ReportStatus($t) {
     Get-TaskStatus $t
 }
 
+# One task as report fields (used on screen, in the copied report and in CSV)
 function Get-ReportRow($t) {
     $proj = Get-Project $t.ProjectId
     [pscustomobject][ordered]@{
@@ -2879,6 +3008,7 @@ function Get-ReportDetailsMode {
     switch ([string]$reportDetailsBox.SelectedItem) { "Don't show" { 'None' } 'Full' { 'Full' } default { 'Partial' } }
 }
 
+# The details text for reports, following the Details setting (none / partial / full)
 function Get-ReportDetails($t) {
     switch (Get-ReportDetailsMode) {
         'None'  { '' }
@@ -2907,10 +3037,12 @@ function Split-WrapText([string]$text, [int]$max) {
     }
 }
 
+# "N completed, M open" for a report heading
 function Get-CountText($done, $open) {
     if ($onlyDone.Checked) { "$done completed" } else { "$done completed, $open open" }
 }
 
+# True if reports are grouped by section (the default)
 function Test-BySection { [string]$reportGroupBox.SelectedItem -eq 'Sections' }
 
 # The groups shown in the report list: one per section/subsection (default), or Completed / Open
@@ -2937,6 +3069,7 @@ function Get-ReportGroups($rep) {
     $groups
 }
 
+# Rebuilds the Reports page
 function Refresh-Report {
     $rep = Get-Report
     $r = $rep.Range
@@ -3036,93 +3169,246 @@ function Refresh-Report {
 $BoxChecked = [string][char]0x2611                                     # ballot box with check
 $BoxEmpty   = [string][char]0x2610                                     # empty ballot box
 
-function Get-ReportLine($t, [string]$indent) {
+# ---------------------------------------------------------------------
+#  Copied report. The report is first turned into a simple list of
+#  "blocks" (On leave, each section, Questions), then written out twice:
+#    - as formatted HTML, for pasting into Outlook, Word or Teams
+#    - as plain text with underlined headings, for pasting into Notepad
+#  Copy report puts both on the clipboard; the app you paste into picks one.
+# ---------------------------------------------------------------------
+
+# Everything the copied report shows for one task, comment or question
+function Get-ReportItemInfo($t) {
+    if ($t.Kind -eq 'Question') {
+        $status = Get-QuestionStatusText $t
+        return @{
+            Mark = $(if ($t.Answered) { $BoxChecked } else { $BoxEmpty }); Title = [string]$t.Title; Tag = ''
+            Status = $status; StatusKind = $(if ($t.Answered) { 'done' } else { 'open' })
+            Extra = $(if ($t.Ask) { "Ask: $($t.Ask)" } else { '' }); Details = (Get-ReportDetails $t)
+            Priority = ''; IsComment = $false
+        }
+    }
     $row = Get-ReportRow $t
-    if ($t.IsComment) {                                                # comments: a bullet, no box or dates
-        $line = "$indent$([char]0x2022) $($row.Task)"
-        if ($row.Details) { foreach ($dl in @(Split-WrapText $row.Details 100)) { $line += "`r`n$indent      $dl" } }
-        return $line
+    if ($t.IsComment) {
+        return @{ Mark = [string][char]0x2022; Title = $row.Task; Tag = ''; Status = ''; StatusKind = 'comment'
+                  Extra = ''; Details = $row.Details; Priority = ''; IsComment = $true }
     }
-    $rpt = if ($row.Repeats) { " ($($row.Repeats))" } else { '' }       # e.g. "(Daily)" for repeating tasks
-    if ($t.Done) {
-        $line = "$indent$BoxChecked $($row.Task)$rpt   - $($row.Status)"
-    } else {
-        $due  = if ($row.Due) { "   - due $($row.Due)" } else { '' }
-        $flag = if ($row.Status -in 'Overdue', 'Due today' -or $row.Status -like 'Snoozed*') { " [$($row.Status)]" } else { '' }
-        $line = "$indent$BoxEmpty $($row.Task)$rpt$due$flag"
+    $kindOf = if ($t.Done) { 'done' } elseif ($row.Status -eq 'Overdue') { 'overdue' } elseif ($row.Status -eq 'Due today') { 'today' }
+              elseif ($row.Status -like 'Snoozed*' -or $row.Status -like 'Upcoming*') { 'snoozed' } else { 'open' }
+    $status = if ($t.Done) { $row.Status }
+              elseif ($kindOf -in 'overdue', 'today') { "Due $($row.Due) - $($row.Status)" }
+              elseif ($kindOf -eq 'snoozed') { $row.Status }
+              elseif ($row.Due) { "Due $($row.Due)" } else { 'Open' }
+    @{
+        Mark = $(if ($t.Done) { $BoxChecked } else { $BoxEmpty }); Title = $row.Task
+        Tag = $(if ($row.Repeats) { "($($row.Repeats))" } else { '' })
+        Status = $status; StatusKind = $kindOf
+        Extra = $(if ($row.Project) { "Project: $($row.Project)" } else { '' })
+        Details = $row.Details; Priority = $(if (-not $t.Done) { [string]$t.Priority } else { '' }); IsComment = $false
     }
-    if ($row.Project) { $line += "   (project: $($row.Project))" }
-    if ($row.Details) {                                                 # partial = one short line, full = every line
-        foreach ($dl in @(Split-WrapText $row.Details 100)) { $line += "`r`n$indent      $dl" }
-    }
-    $line
 }
 
-function Get-ReportText {
-    $rep = Get-Report; $r = $rep.Range
-    $sb = New-Object System.Text.StringBuilder
-    $rangeText = if ($r.Start -eq $r.End) { $r.Start.ToString('dddd M/d/yyyy') } else { $r.Start.ToString('ddd M/d/yyyy') + ' to ' + $r.End.ToString('ddd M/d/yyyy') }
-    [void]$sb.AppendLine("Task report - $($r.Name) ($rangeText)")
-    [void]$sb.AppendLine((Get-CountText $rep.Completed.Count $rep.Open.Count))
-
-    if (@($rep.Leave).Count) {                                         # On leave comes first
-        [void]$sb.AppendLine('')
-        [void]$sb.AppendLine("ON LEAVE ($(Format-LeaveDays (Get-ReportLeaveDays $rep)))")
-        foreach ($e in $rep.Leave) {
-            $noteText = if ($e.Notes) { "   - $($e.Notes)" } else { '' }
-            [void]$sb.AppendLine("  $($e.Date.ToString('ddd M/d')):  $($e.Part)$noteText")
-        }
+# The report as blocks: @{ Type; Title; Counts; Depth; Items }
+function Get-ReportBlocks($rep) {
+    $blocks = @()
+    if (@($rep.Leave).Count) {
+        $blocks += @{ Type = 'Leave'; Title = 'ON LEAVE'; Counts = (Format-LeaveDays (Get-ReportLeaveDays $rep)); Depth = 0; Items = @($rep.Leave) }
     }
-
     if (Test-BySection) {
-        # Indented outline: sections, their subsections, and the tasks in each
+        $known = @{}
         foreach ($s in $script:Sections) {
-            $block = @(Get-SectionBlock $s)
-            $bDone = @($rep.Completed | Where-Object { $block -contains $_.Section })
-            $bOpen = @($rep.Open | Where-Object { $block -contains $_.Section })
+            $known[$s] = $true
+            $block  = @(Get-SectionBlock $s)
+            $bDone  = @($rep.Completed | Where-Object { $block -contains $_.Section })
+            $bOpen  = @($rep.Open | Where-Object { $block -contains $_.Section })
             $bNotes = @($rep.Comments | Where-Object { $block -contains $_.Section })
-            if (-not ($bDone.Count + $bOpen.Count + $bNotes.Count)) { continue }      # nothing here or in its subsections
-            $indent = '    ' * (Get-SectionDepth $s)
-            if (-not (Get-SectionParent $s)) { [void]$sb.AppendLine('') }
-            [void]$sb.AppendLine("$indent$((Get-SectionLeaf $s).ToUpper())  ($(Get-CountText $bDone.Count $bOpen.Count))")
-            foreach ($t in @($rep.Completed | Where-Object { $_.Section -eq $s }) + @($rep.Open | Where-Object { $_.Section -eq $s }) + @($rep.Comments | Where-Object { $_.Section -eq $s })) {
-                if ($t) { [void]$sb.AppendLine((Get-ReportLine $t "$indent  ")) }
-            }
+            if (-not ($bDone.Count + $bOpen.Count + $bNotes.Count)) { continue }   # nothing here or in its subsections
+            $own = @($rep.Completed | Where-Object { $_.Section -eq $s }) + @($rep.Open | Where-Object { $_.Section -eq $s }) +
+                   @($rep.Comments | Where-Object { $_.Section -eq $s })
+            $blocks += @{ Type = 'Section'; Title = (Get-SectionLeaf $s).ToUpper(); Counts = (Get-CountText $bDone.Count $bOpen.Count)
+                          Depth = (Get-SectionDepth $s); Items = @($own | Where-Object { $_ }) }
         }
-        if (-not ($rep.Completed.Count + $rep.Open.Count + @($rep.Comments).Count)) { [void]$sb.AppendLine(''); [void]$sb.AppendLine('(no tasks in this period)') }
+        $other = @(@($rep.Completed) + @($rep.Open) + @($rep.Comments) | Where-Object { $_ -and -not $known.ContainsKey([string]$_.Section) })
+        if ($other.Count) { $blocks += @{ Type = 'Section'; Title = 'OTHER'; Counts = ''; Depth = 0; Items = $other } }
     } else {
         foreach ($g in @(Get-ReportGroups $rep)) {
-            [void]$sb.AppendLine('')
-            [void]$sb.AppendLine(([string]$g.Title).ToUpper())
-            foreach ($t in $g.Tasks) { if ($t) { [void]$sb.AppendLine((Get-ReportLine $t '  ')) } }
-            if (-not @($g.Tasks).Count) { [void]$sb.AppendLine('  (none)') }
+            $blocks += @{ Type = 'Section'; Title = ([string]$g.Title).ToUpper(); Counts = ''; Depth = 0; Items = @($g.Tasks | Where-Object { $_ }) }
         }
     }
+    $allQ = @(@($rep.QAnswered) + @($rep.QOpen) | Where-Object { $_ })
+    if ($allQ.Count) { $blocks += @{ Type = 'Questions'; Title = 'QUESTIONS'; Counts = (Get-QuestionCountText $rep); Depth = 0; Items = $allQ } }
+    $blocks
+}
 
-    # Questions, at the end
-    $allQ = @($rep.QAnswered) + @($rep.QOpen)
-    if ($allQ.Count) {
-        [void]$sb.AppendLine('')
-        [void]$sb.AppendLine("QUESTIONS ($(Get-QuestionCountText $rep))")
-        foreach ($q in $allQ) {
-            if (-not $q) { continue }
-            $mark = if ($q.Answered) { $BoxChecked } else { $BoxEmpty }
-            $who  = if ($q.Ask) { "   (ask $($q.Ask))" } else { '' }
-            $line = "  $mark $($q.Title)$who   - $(Get-QuestionStatusText $q)"
-            $answer = Get-ReportDetails $q
-            if ($answer) { foreach ($dl in @(Split-WrapText $answer 100)) { $line += "`r`n        $dl" } }
-            [void]$sb.AppendLine($line)
+# The summary parts at the top of a copied report
+function Get-ReportSummaryLine($rep) {
+    $today = (Get-Date).Date
+    $parts = @("$($rep.Completed.Count) completed")
+    if (-not $onlyDone.Checked) {
+        $overdue = @($rep.Open | Where-Object { $_.Due -and [datetime]$_.Due -lt $today }).Count
+        $parts += "$($rep.Open.Count) open ($overdue overdue)"
+    }
+    $ld = Get-ReportLeaveDays $rep
+    if ($ld) { $parts += "On leave: $(Format-LeaveDays $ld)" }
+    if (@($rep.QAnswered).Count + @($rep.QOpen).Count) { $parts += "Questions: $(Get-QuestionCountText $rep)" }
+    $parts
+}
+
+# A report period as readable dates
+function Get-ReportRangeText($r) {
+    if ($r.Start -eq $r.End) { $r.Start.ToString('dddd, MMMM d, yyyy') }
+    else { $r.Start.ToString('ddd MMM d, yyyy') + ' to ' + $r.End.ToString('ddd MMM d, yyyy') }
+}
+
+# ---------- Plain text ----------
+function Format-ReportText($rep, $blocks) {
+    $sb = New-Object System.Text.StringBuilder
+    $nl = "`r`n"
+    $title = "TASK REPORT - $(([string]$rep.Range.Name).ToUpper())"
+    [void]$sb.Append($title + $nl)
+    [void]$sb.Append((Get-ReportRangeText $rep.Range) + $nl)
+    [void]$sb.Append(((Get-ReportSummaryLine $rep) -join '  |  ') + $nl)
+    [void]$sb.Append(('=' * 64) + $nl)
+
+    foreach ($b in $blocks) {
+        $indent = '    ' * $b.Depth
+        $head = if ($b.Counts) { "$($b.Title)  ($($b.Counts))" } else { $b.Title }
+        [void]$sb.Append($nl + $indent + $head + $nl)
+        [void]$sb.Append($indent + ('-' * $head.Length) + $nl)
+        switch ($b.Type) {
+            'Leave' {
+                foreach ($e in $b.Items) {
+                    $line = '  ' + $e.Date.ToString('ddd M/d').PadRight(11) + ([string]$e.Part).PadRight(10)
+                    if ($e.Notes) { $line += $e.Notes }
+                    [void]$sb.Append($line.TrimEnd() + $nl)
+                }
+            }
+            default {
+                foreach ($t in $b.Items) {
+                    $i = Get-ReportItemInfo $t
+                    $name = "$($i.Mark) $($i.Title)"
+                    if ($i.Tag) { $name += " $($i.Tag)" }
+                    if ($i.Priority -in 'Critical', 'High') { $name += " [$($i.Priority)]" }
+                    $line = "$indent  $name"
+                    $right = @($i.Status, $i.Extra | Where-Object { $_ }) -join '   '
+                    if ($right) { $line = $line.PadRight([Math]::Max(52, $line.Length + 3)) + $right }
+                    [void]$sb.Append($line.TrimEnd() + $nl)
+                    if ($i.Details) {
+                        foreach ($dl in @(Split-WrapText $i.Details 90)) { [void]$sb.Append("$indent      $dl" + $nl) }
+                    }
+                }
+                if (-not @($b.Items).Count) { [void]$sb.Append("$indent  (none)" + $nl) }
+            }
         }
     }
+    if (-not @($blocks | Where-Object { $_.Type -ne 'Leave' }).Count) { [void]$sb.Append($nl + '(no tasks in this period)' + $nl) }
     $sb.ToString()
 }
 
-function Copy-Report {
-    $text = Get-ReportText
-    try { Set-Clipboard -Value $text } catch { [System.Windows.Forms.Clipboard]::SetText($text) }
-    $statusLabel.Text = 'Report copied. Paste it into an email or document.'
+# ---------- HTML (for Outlook / Word / Teams) ----------
+# HTML-escape, and turn every non-ASCII character into &#NNNN; so the clipboard bytes are plain ASCII
+function ConvertTo-HtmlText([string]$s) {
+    $e = [System.Net.WebUtility]::HtmlEncode($s)
+    $sb = New-Object System.Text.StringBuilder
+    foreach ($ch in $e.ToCharArray()) { if ([int]$ch -gt 127) { [void]$sb.Append("&#$([int]$ch);") } else { [void]$sb.Append($ch) } }
+    $sb.ToString()
 }
 
+# The copied report as formatted HTML (for Outlook, Word, Teams)
+function Format-ReportHtml($rep, $blocks) {
+    $H = { param($s) ConvertTo-HtmlText ([string]$s) }
+    $font = "font-family:'Segoe UI',Arial,sans-serif;"
+    $statusColors = @{ done = '#15803d'; overdue = '#b91c1c'; today = '#c2410c'; snoozed = '#64748b'; open = '#334155'; comment = '#5c508c' }
+    $sb = New-Object System.Text.StringBuilder
+    [void]$sb.Append("<div style=`"$font font-size:10.5pt;color:#1e293b`">")
+    [void]$sb.Append("<div style=`"font-size:16pt;font-weight:bold;color:#1e2a3d`">Task report &ndash; $(& $H $rep.Range.Name)</div>")
+    [void]$sb.Append("<div style=`"color:#64748b;margin:2px 0 8px 0`">$(& $H (Get-ReportRangeText $rep.Range))</div>")
+    [void]$sb.Append("<div style=`"background:#f1f5f9;border-left:4px solid #3b82f6;padding:6px 10px;margin-bottom:6px`">" +
+                     ((@(Get-ReportSummaryLine $rep) | ForEach-Object { & $H $_ }) -join ' &nbsp;&middot;&nbsp; ') + '</div>')
+
+    foreach ($b in $blocks) {
+        $pad = 24 * $b.Depth
+        $size = if ($b.Depth) { '11pt' } else { '12.5pt' }
+        $line = if ($b.Depth) { '1px solid #93c5fd' } else { '2px solid #3b82f6' }
+        $counts = if ($b.Counts) { " <span style=`"font-weight:normal;color:#64748b;font-size:10pt`">($(& $H $b.Counts))</span>" } else { '' }
+        [void]$sb.Append("<div style=`"margin:14px 0 4px ${pad}px;padding-bottom:2px;border-bottom:$line;font-size:$size;font-weight:bold;color:#1e2a3d`">$(& $H $b.Title)$counts</div>")
+        [void]$sb.Append("<table style=`"border-collapse:collapse;margin-left:${pad}px;$font font-size:10.5pt`">")
+        if ($b.Type -eq 'Leave') {
+            foreach ($e in $b.Items) {
+                [void]$sb.Append('<tr>' +
+                    "<td style=`"padding:3px 16px 3px 4px;white-space:nowrap;font-weight:bold`">$(& $H $e.Date.ToString('dddd M/d'))</td>" +
+                    "<td style=`"padding:3px 16px 3px 4px;white-space:nowrap;color:#5b21b6`">$(& $H $e.Part)</td>" +
+                    "<td style=`"padding:3px 4px;color:#475569`">$(& $H $e.Notes)</td></tr>")
+            }
+        } else {
+            foreach ($t in $b.Items) {
+                $i = Get-ReportItemInfo $t
+                $titleStyle = if ($i.IsComment) { 'font-style:italic;color:#5c508c;' } elseif ($i.StatusKind -eq 'done') { 'color:#475569;' } else { '' }
+                $pill = switch ($i.Priority) {
+                    'Critical' { ' <span style="background:#fde4e4;color:#991b1b;font-size:8.5pt;padding:0 5px">Critical</span>' }
+                    'High'     { ' <span style="background:#fff2d4;color:#854d0e;font-size:8.5pt;padding:0 5px">High</span>' }
+                    default    { '' }
+                }
+                $tag = if ($i.Tag) { " <span style=`"color:#2563eb`">$(& $H $i.Tag)</span>" } else { '' }
+                $details = if ($i.Details) {
+                    $lines = @(([string]$i.Details) -split "`r?`n" | ForEach-Object { & $H $_ })
+                    "<div style=`"color:#6b7280;font-size:9.5pt;margin-top:1px`">$($lines -join '<br>')</div>"
+                } else { '' }
+                $color = $statusColors[$i.StatusKind]
+                [void]$sb.Append('<tr>' +
+                    "<td style=`"padding:3px 6px 3px 4px;vertical-align:top;color:#475569`">$(& $H $i.Mark)</td>" +
+                    "<td style=`"padding:3px 18px 3px 0;vertical-align:top`"><span style=`"$titleStyle`">$(& $H $i.Title)</span>$tag$pill$details</td>" +
+                    "<td style=`"padding:3px 14px 3px 0;vertical-align:top;white-space:nowrap;color:$color`">$(& $H $i.Status)</td>" +
+                    "<td style=`"padding:3px 4px;vertical-align:top;white-space:nowrap;color:#64748b`">$(& $H $i.Extra)</td></tr>")
+            }
+        }
+        [void]$sb.Append('</table>')
+    }
+    if (-not @($blocks | Where-Object { $_.Type -ne 'Leave' }).Count) {
+        [void]$sb.Append('<p style="color:#64748b">No tasks in this period.</p>')
+    }
+    [void]$sb.Append('</div>')
+    $sb.ToString()
+}
+
+# Wrap an HTML fragment in the clipboard's "HTML Format" header (byte offsets; the HTML is pure ASCII)
+function New-ClipboardHtml([string]$fragment) {
+    $pre  = '<html><head><meta charset="utf-8"></head><body><!--StartFragment-->'
+    $post = '<!--EndFragment--></body></html>'
+    $tpl  = "Version:0.9`r`nStartHTML:{0:D10}`r`nEndHTML:{1:D10}`r`nStartFragment:{2:D10}`r`nEndFragment:{3:D10}`r`n"
+    $enc  = [System.Text.Encoding]::UTF8
+    $startHtml = $enc.GetByteCount(($tpl -f 0, 0, 0, 0))
+    $startFrag = $startHtml + $enc.GetByteCount($pre)
+    $endFrag   = $startFrag + $enc.GetByteCount($fragment)
+    $endHtml   = $endFrag + $enc.GetByteCount($post)
+    ($tpl -f $startHtml, $endHtml, $startFrag, $endFrag) + $pre + $fragment + $post
+}
+
+# The copied report as plain text
+function Get-ReportText {
+    $rep = Get-Report
+    Format-ReportText $rep @(Get-ReportBlocks $rep)
+}
+
+# Copy report: puts both the formatted and the plain-text report on the clipboard
+function Copy-Report {
+    $rep    = Get-Report
+    $blocks = @(Get-ReportBlocks $rep)
+    $text   = Format-ReportText $rep $blocks
+    try {
+        $data = New-Object System.Windows.Forms.DataObject
+        $data.SetData([System.Windows.Forms.DataFormats]::Html, (New-ClipboardHtml (Format-ReportHtml $rep $blocks)))
+        $data.SetData([System.Windows.Forms.DataFormats]::UnicodeText, $text)
+        [System.Windows.Forms.Clipboard]::SetDataObject($data, $true)
+        $statusLabel.Text = 'Report copied. Paste into Outlook, Word or Teams for the formatted version, or into Notepad for plain text.'
+    } catch {
+        # Formatted copy not possible here (e.g. clipboard busy): fall back to plain text
+        try { Set-Clipboard -Value $text } catch { [System.Windows.Forms.Clipboard]::SetText($text) }
+        $statusLabel.Text = 'Report copied as plain text.'
+    }
+}
+
+# Export CSV: saves the report as a CSV file
 function Export-Report {
     $rep = Get-Report
     $dlg = New-Object System.Windows.Forms.SaveFileDialog
@@ -3202,6 +3488,7 @@ function Get-BriefingTasks {
                     @{ Expression = { [string]$_.Title } })
 }
 
+# The daily briefing time from Settings
 function Get-BriefingTime {
     try { [timespan]([string]$script:Settings.BriefingTime) } catch { [timespan]'06:00' }
 }
@@ -3229,6 +3516,7 @@ function Open-Task($t) {
     Request-Refresh
 }
 
+# The daily briefing window: open Critical and High tasks
 function Show-Briefing([switch]$Manual, [switch]$Startup) {
     $tasks = @(Get-BriefingTasks)
     if (-not $tasks.Count) {
@@ -3323,6 +3611,7 @@ function Test-DailyBriefing {
 
 # Settings tab controls
 $script:LoadingSettings = $false
+# Puts the saved settings into the Settings page controls
 function Load-SettingsUi {
     $script:LoadingSettings = $true
     $chkBrief.Checked  = [bool]$script:Settings.BriefingEnabled
@@ -3396,6 +3685,7 @@ function Get-OpenProjects($w) {
     })
 }
 
+# The "It's a new week" window; returns $true to carry work over
 function Show-NewWeekPrompt([string]$cur, [string]$prev, $tasks, $projects, $questions = @()) {
     $active  = @($tasks | Where-Object { -not (Test-Snoozed $_) -and -not $_.IsComment }).Count
     $notes   = @($tasks | Where-Object { $_.IsComment }).Count
@@ -3443,6 +3733,7 @@ function Show-NewWeekPrompt([string]$cur, [string]$prev, $tasks, $projects, $que
     [string]$answer -ne 'No'                                            # closing the window counts as yes
 }
 
+# At the start of a new week, offers to bring unfinished work over from the most recent week
 function Test-NewWeek {
     if ($script:InWeekPrompt) { return }
     $cur = Get-ThisWeekKey
@@ -3506,6 +3797,7 @@ function Test-WeekRollover {
 # =====================================================================
 function Get-SelectedQuestions { @(foreach ($i in $questionList.SelectedItems) { if ($i.Tag) { $i.Tag } }) }
 
+# Rebuilds the Questions page
 function Refresh-Questions {
     $keep = @(Get-SelectedQuestions | ForEach-Object { $_.Id })
     if ($script:SelectQuestionId) { $keep = @($script:SelectQuestionId); $script:SelectQuestionId = $null }
@@ -3537,6 +3829,7 @@ function Refresh-Questions {
     Set-ColumnWidths $questionList $QuestionCols ($questionList.ClientSize.Width)
 }
 
+# Adds the question typed in the Questions page box
 function Add-Question {
     $text = $qText.Text.Trim()
     if (-not $text) { $qText.Focus(); return }
@@ -3559,6 +3852,7 @@ function Add-Question {
     Request-Refresh
 }
 
+# Marks the selected questions answered / open
 function Toggle-Answered {
     $sel = @(Get-SelectedQuestions)
     if (-not $sel.Count) { $statusLabel.Text = 'Select a question first.'; return }
@@ -3570,6 +3864,7 @@ function Toggle-Answered {
     Save-Data; Request-Refresh
 }
 
+# Deletes the selected questions (after asking)
 function Remove-Questions {
     $sel = @(Get-SelectedQuestions)
     if (-not $sel.Count) { $statusLabel.Text = 'Select a question first.'; return }
@@ -3582,6 +3877,7 @@ function Remove-Questions {
     Save-Data; Request-Refresh
 }
 
+# Edits the text of the selected question
 function Edit-QuestionText {
     $sel = @(Get-SelectedQuestions); if (-not $sel.Count) { return }
     $q = $sel[0]
@@ -3589,6 +3885,7 @@ function Edit-QuestionText {
     if ($new -and $new.Trim()) { $q.Title = $new.Trim(); Save-Data; Request-Refresh }
 }
 
+# Edits "who to ask" for the selected questions
 function Edit-QuestionAsk {
     $sel = @(Get-SelectedQuestions); if (-not $sel.Count) { return }
     $new = [Microsoft.VisualBasic.Interaction]::InputBox('Who to ask (leave empty for no one):', 'Who to ask', [string]$sel[0].Ask)
@@ -3664,13 +3961,16 @@ function Get-LeaveDays($leave) {                                      # All day 
     $n
 }
 
+# Leave days as text: "1 day", "2.5 days" (-Short: just the number)
 function Format-LeaveDays([double]$n, [switch]$Short) {
     $num = if ($n -eq [math]::Floor($n)) { [string][int]$n } else { $n.ToString('0.#') }
     if ($Short) { $num } elseif ($n -eq 1) { '1 day' } else { "$num days" }
 }
 
+# The date key (yyyy-MM-dd) of a weekday in the week on screen (1 = Monday)
 function Get-LeaveDateKey([int]$offset) { ([datetime]$script:ViewWeek).AddDays($offset).ToString('yyyy-MM-dd') }
 
+# The leave record for a weekday in the week on screen (-Create makes one)
 function Get-LeaveEntry([int]$offset, [switch]$Create) {
     $k = Get-LeaveDateKey $offset
     if (-not $script:Leave.ContainsKey($k)) {
@@ -3680,12 +3980,14 @@ function Get-LeaveEntry([int]$offset, [switch]$Create) {
     $script:Leave[$k]
 }
 
+# Sets a weekday to Working / AM / PM / All day
 function Set-LeaveDay([int]$offset, [string]$part) {
     $e = Get-LeaveEntry $offset -Create
     $e.Part = if ($part -eq 'Working') { '' } else { $part }
     Save-Data; Update-LeaveTotal; Update-Status
 }
 
+# Saves the note typed for a weekday (shortly after typing stops)
 function Set-LeaveNote([int]$offset, [string]$text) {
     $e = Get-LeaveEntry $offset -Create
     $e.Note = $text
@@ -3693,11 +3995,13 @@ function Set-LeaveNote([int]$offset, [string]$text) {
     $notesTimer.Stop(); $notesTimer.Start()
 }
 
+# Updates the "On leave this week" total
 function Update-LeaveTotal {
     $n = Get-LeaveDays $script:Leave
     $leaveTotal.Text = if ($n) { "On leave this week: $(Format-LeaveDays $n)" } else { 'No leave this week.' }
 }
 
+# Rebuilds the On Leave page for the week on screen
 function Refresh-Leave {
     if (-not $script:ViewWeek) { return }
     $script:LoadingLeave = $true
@@ -3754,6 +4058,7 @@ function Get-ItemKind($o) {
     'Task'
 }
 
+# Which fields the "View / edit all details" window shows for each kind of item
 function Get-EditorFields([string]$kind) {
     $sections = @($script:Sections)
     switch ($kind) {
@@ -3791,6 +4096,7 @@ function Get-EditorFields([string]$kind) {
     )
 }
 
+# The "View / edit all details" window: edit every field, then keep related fields consistent
 function Show-ItemEditor($obj) {
     if (-not $obj) { return }
     $kind   = Get-ItemKind $obj
@@ -3927,6 +4233,7 @@ function Get-MenuItemTag($menu) {
     $null
 }
 
+# Rebuilds every page (normally called through Request-Refresh)
 function Refresh-All { Refresh-Main; Refresh-Projects; Refresh-Questions; Refresh-Leave; Refresh-Snoozed; Refresh-Report; Update-Status; Sync-Details }
 
 # =====================================================================
@@ -3968,6 +4275,7 @@ function Set-DetailLabels($t) {
     Layout-Details
 }
 
+# Shows a task/comment/question in the details pane on the right (or a message if none)
 function Show-Details($t, [string]$heading = 'No task selected', [string]$message = 'Select a task to see and add its details.') {
     Save-Notes
     $script:DetailsTask = $t
@@ -3988,6 +4296,7 @@ function Show-Details($t, [string]$heading = 'No task selected', [string]$messag
     Layout-Details
 }
 
+# Follows the selection on task lists to the details pane
 function Update-DetailsFromSelection {
     $sel = @(Get-SelectedTasks)
     if ($sel.Count -eq 1) {

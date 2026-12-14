@@ -17,10 +17,15 @@ You can also open the script in Notepad, copy everything, and paste it into a Po
 - **Projects** with progress tracking.
 - **Questions** with a "who to ask" field and an answer box.
 - **On Leave** for recording AM, PM or all-day leave for each weekday.
-- **Reports** for today, this week, last week, this month, last month or this year. You can copy a report as text or export it to CSV.
+- **Reports** for today, this week, last week, this month, last month or this year. **Copy report** puts a formatted version on the clipboard for Outlook, Word or Teams, plus plain text for Notepad. You can also export to CSV.
 - **Daily briefing** of Critical and High tasks, shown at startup and at a set time (6 AM by default).
+- **Comments** you can add to sections alongside tasks, and a **View / edit all details** window for any item.
 - **Settings** for the briefing, what double-clicking does, and the snooze time.
 
 ## Your data
 
 Everything is saved to `TaskManager.json` in your user folder (`%USERPROFILE%`). The data file is not part of this repo.
+
+## Reading the code
+
+The comment block at the top of `TaskManager.ps1` explains how the script is organised, how the data is stored, and the PowerShell and Windows Forms quirks to know before changing it. Every function has a one-line comment saying what it does.
