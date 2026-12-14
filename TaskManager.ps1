@@ -1,5 +1,5 @@
 <#
-  TaskManager.ps1  (Task Manager v1.6) - a no-install task manager GUI for Windows PowerShell 5.1 / PowerShell 7 on Windows.
+  TaskManager.ps1  (Task Manager v1.7) - a no-install task manager GUI for Windows PowerShell 5.1 / PowerShell 7 on Windows.
   Uses only built-in .NET WinForms. Tasks are saved to $HOME\TaskManager.json. An older $HOME\PSTasks.json is copied over
   automatically the first time (the old file is left in place as a backup).
 
@@ -79,7 +79,7 @@ if (-not $owned) {
 }
 
 $AppName          = 'Task Manager'
-$AppVersion       = '1.6'                                 # shown in the window title
+$AppVersion       = '1.7'                                 # shown in the window title
 $AppTitle         = "$AppName v$AppVersion"
 $DataFile         = Join-Path $HOME 'TaskManager.json'
 $OldDataFile      = Join-Path $HOME 'PSTasks.json'          # name used by earlier versions
@@ -740,6 +740,8 @@ $copyReportBtn   = New-BarButton 'Copy report' 95
 $exportReportBtn = New-BarButton 'Export CSV...' 100
 $reportBar.Controls.AddRange(@($periodLbl, $periodBox, $reportGroupLbl, $reportGroupBox, $reportDetailsLbl, $reportDetailsBox,
                                $onlyDone, $repShowComments, $copyReportBtn, $exportReportBtn))
+$reportBar.SetFlowBreak($repShowComments, $true)                       # Copy report / Export CSV on their own line below
+$copyReportBtn.Margin = '4,4,3,4'
 
 $reportSummary = New-Object System.Windows.Forms.Label
 $reportSummary.Dock = 'Top'; $reportSummary.Height = 62; $reportSummary.Padding = '6,4,6,0'
