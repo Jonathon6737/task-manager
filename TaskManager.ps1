@@ -1,5 +1,5 @@
 <#
-  TaskManager.ps1  (Task Manager v1.7) - a no-install task manager GUI for Windows PowerShell 5.1 / PowerShell 7 on Windows.
+  TaskManager.ps1  (Task Manager v1.8) - a no-install task manager GUI for Windows PowerShell 5.1 / PowerShell 7 on Windows.
   Uses only built-in .NET WinForms. Tasks are saved to $HOME\TaskManager.json. An older $HOME\PSTasks.json is copied over
   automatically the first time (the old file is left in place as a backup).
 
@@ -79,7 +79,7 @@ if (-not $owned) {
 }
 
 $AppName          = 'Task Manager'
-$AppVersion       = '1.7'                                 # shown in the window title
+$AppVersion       = '1.8'                                 # shown in the window title
 $AppTitle         = "$AppName v$AppVersion"
 $DataFile         = Join-Path $HOME 'TaskManager.json'
 $OldDataFile      = Join-Path $HOME 'PSTasks.json'          # name used by earlier versions
@@ -2773,8 +2773,8 @@ function Get-Report {
         $open = @(Sort-Tasks @($pool | Where-Object {
             -not $_.Done -and -not $_.IsComment -and -not $_.Missed -and (Test-Match $_) -and (
                 (Test-InRange $_.Created $r) -or (Test-InRange $_.Due $r) -or ($_.Due -and [datetime]$_.Due -lt $today) -or
-                # still snoozed (however long ago): shown in any period that includes today
-                ((Test-Snoozed $_) -and -not $_.AutoSnooze -and $r.Start -le $today -and $r.End -ge $today))
+                # still snoozed (however long ago): shown in any period from when it was added onwards
+                ((Test-Snoozed $_) -and -not $_.AutoSnooze -and (-not $_.Created -or ([datetime]$_.Created).Date -le $r.End)))
         }))
     }
     # Questions: answered during the period, plus (unless "Only show completed") those still open
