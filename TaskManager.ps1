@@ -1,5 +1,5 @@
 <#
-  TaskManager.ps1  (Task Manager v1.5) - a no-install task manager GUI for Windows PowerShell 5.1 / PowerShell 7 on Windows.
+  TaskManager.ps1  (Task Manager v1.6) - a no-install task manager GUI for Windows PowerShell 5.1 / PowerShell 7 on Windows.
   Uses only built-in .NET WinForms. Tasks are saved to $HOME\TaskManager.json. An older $HOME\PSTasks.json is copied over
   automatically the first time (the old file is left in place as a backup).
 
@@ -53,6 +53,8 @@
               Weekly on the Sunday of its week, Monthly on the 1st, Yearly on Jan 1.
               If a repeating task isn't done by the end of its period, it becomes "Missed" (can't be completed;
               shown with completed ones) and the current period's instance replaces it.
+  Editing   : right-click any task, comment, question or project > "View / edit all details..." to change
+              every field, including the dates it was added, completed, answered or snoozed until.
   Shortcuts : Enter = add task, Space = done/undo, S = snooze menu, F2 / double-click = edit title, Delete = delete.
               Right-click any task for all options (snooze, move to section, priority, due date...).
 #>
@@ -77,7 +79,7 @@ if (-not $owned) {
 }
 
 $AppName          = 'Task Manager'
-$AppVersion       = '1.5'                                 # shown in the window title
+$AppVersion       = '1.6'                                 # shown in the window title
 $AppTitle         = "$AppName v$AppVersion"
 $DataFile         = Join-Path $HOME 'TaskManager.json'
 $OldDataFile      = Join-Path $HOME 'PSTasks.json'          # name used by earlier versions
@@ -733,7 +735,7 @@ $reportDetailsLbl = New-Object System.Windows.Forms.Label
 $reportDetailsLbl.Text = 'Details:'; $reportDetailsLbl.AutoSize = $true; $reportDetailsLbl.Margin = '4,7,0,0'
 $reportDetailsBox = New-Object System.Windows.Forms.ComboBox
 $reportDetailsBox.DropDownStyle = 'DropDownList'; $reportDetailsBox.Width = 100
-[void]$reportDetailsBox.Items.AddRange(@("Don't show", 'Partial', 'Full')); $reportDetailsBox.SelectedIndex = 1
+[void]$reportDetailsBox.Items.AddRange(@("Don't show", 'Partial', 'Full')); $reportDetailsBox.SelectedItem = 'Full'
 $copyReportBtn   = New-BarButton 'Copy report' 95
 $exportReportBtn = New-BarButton 'Export CSV...' 100
 $reportBar.Controls.AddRange(@($periodLbl, $periodBox, $reportGroupLbl, $reportGroupBox, $reportDetailsLbl, $reportDetailsBox,
@@ -2077,7 +2079,9 @@ $miDetails    = New-MenuItem 'Edit details' {
     if ($detNotes.Enabled) { $detNotes.Focus(); $detNotes.SelectionStart = $detNotes.TextLength }
 }
 $miDelete     = New-MenuItem 'Delete' { Remove-Selected }
-$rowMenu.Items.AddRange(@($miDone, $miSnooze, $miUnsnooze, (New-Object System.Windows.Forms.ToolStripSeparator),
+$miView       = New-MenuItem 'View / edit all details...' { $o = Get-MenuItemTag $rowMenu; if ($o -and $o.Kind -ne 'Leave') { Show-ItemEditor $o } }
+$miViewSep    = New-Object System.Windows.Forms.ToolStripSeparator
+$rowMenu.Items.AddRange(@($miView, $miViewSep, $miDone, $miSnooze, $miUnsnooze, (New-Object System.Windows.Forms.ToolStripSeparator),
                           $miMove, $miProject, $miPriority, $miDue, $miRepeat, $miEdit, $miDetails, (New-Object System.Windows.Forms.ToolStripSeparator), $miDelete))
 # Right-clicking an up/down arrow: list every section in that direction to jump straight to
 $arrowMenu = New-Object System.Windows.Forms.ContextMenuStrip
@@ -2126,8 +2130,17 @@ $rowMenu.Add_Opening({
             return
         }
     }
+    foreach ($mi in $rowMenu.Items) { $mi.Visible = $true }
     $sel = @(Get-SelectedTasks)
-    if ($sel.Count -eq 0) { $_.Cancel = $true; return }
+    if ($sel.Count -eq 0) {
+        # A question in a report: only the details editor applies
+        $raw = Get-MenuItemTag $rowMenu
+        if ($raw -and $raw.Kind -eq 'Question') {
+            foreach ($mi in $rowMenu.Items) { $mi.Visible = [object]::ReferenceEquals($mi, $miView) }
+            return
+        }
+        $_.Cancel = $true; return
+    }
     $miUnsnooze.Visible = [bool](@($sel | Where-Object { $_.SnoozeUntil }).Count)
     # Comments only get the options that make sense for a note
     $allNotes = -not @($sel | Where-Object { -not $_.IsComment }).Count
@@ -3563,6 +3576,8 @@ function Update-QuestionDetails {
 $qMenu = New-Object System.Windows.Forms.ContextMenuStrip
 $qMiToggle = New-MenuItem 'Mark answered' { Toggle-Answered }
 $qMenu.Items.AddRange(@(
+    (New-MenuItem 'View / edit all details...' { $o = @(Get-SelectedQuestions)[0]; if ($o) { Show-ItemEditor $o } }),
+    (New-Object System.Windows.Forms.ToolStripSeparator),
     $qMiToggle,
     (New-MenuItem 'Write answer' { Update-QuestionDetails; if ($detNotes.Enabled) { $detNotes.Focus(); $detNotes.SelectionStart = $detNotes.TextLength } }),
     (New-Object System.Windows.Forms.ToolStripSeparator),
@@ -3693,6 +3708,189 @@ function Get-LeaveForRange($r) {
         }
     }
     @($out | Sort-Object Date)
+}
+
+# =====================================================================
+#  "View / edit all details": every field of a task, comment, question or project, all editable
+# =====================================================================
+function Get-ItemKind($o) {
+    if ($o.Kind -eq 'Question') { return 'Question' }
+    if ($o.PSObject.Properties.Name -contains 'Name' -and $o.PSObject.Properties.Name -contains 'Status') { return 'Project' }
+    if ($o.IsComment) { return 'Comment' }
+    'Task'
+}
+
+function Get-EditorFields([string]$kind) {
+    $sections = @($script:Sections)
+    switch ($kind) {
+        'Question' { return @(
+            @{ Prop = 'Title'; Label = 'Question'; Type = 'text' }
+            @{ Prop = 'Ask'; Label = 'Who to ask'; Type = 'text' }
+            @{ Prop = 'Answered'; Label = 'Answered'; Type = 'bool' }
+            @{ Prop = 'AnsweredDate'; Label = 'Answered on'; Type = 'date'; Optional = $true }
+            @{ Prop = 'Created'; Label = 'Asked on'; Type = 'date' }
+            @{ Prop = 'Notes'; Label = 'Answer'; Type = 'multiline' }) }
+        'Project' { return @(
+            @{ Prop = 'Name'; Label = 'Name'; Type = 'text' }
+            @{ Prop = 'Status'; Label = 'Status'; Type = 'combo'; Items = @('Active', 'On hold', 'Completed') }
+            @{ Prop = 'Due'; Label = 'Due date'; Type = 'date'; Optional = $true }
+            @{ Prop = 'Created'; Label = 'Created on'; Type = 'date' }
+            @{ Prop = 'Notes'; Label = 'Notes'; Type = 'multiline' }) }
+        'Comment' { return @(
+            @{ Prop = 'Title'; Label = 'Comment'; Type = 'text' }
+            @{ Prop = 'Section'; Label = 'Section'; Type = 'combo'; Items = $sections }
+            @{ Prop = 'Created'; Label = 'Added on'; Type = 'date' }
+            @{ Prop = 'Notes'; Label = 'Details'; Type = 'multiline' }) }
+    }
+    @(
+        @{ Prop = 'Title'; Label = 'Task'; Type = 'text' }
+        @{ Prop = 'Section'; Label = 'Section'; Type = 'combo'; Items = $sections }
+        @{ Prop = 'ProjectId'; Label = 'Project'; Type = 'project' }
+        @{ Prop = 'Priority'; Label = 'Priority'; Type = 'combo'; Items = @('Critical', 'High', 'Normal', 'Low') }
+        @{ Prop = 'Due'; Label = 'Due date'; Type = 'date'; Optional = $true }
+        @{ Prop = 'Repeat'; Label = 'Repeats'; Type = 'combo'; Items = $RepeatChoices }
+        @{ Prop = 'Done'; Label = 'Completed'; Type = 'bool' }
+        @{ Prop = 'DoneDate'; Label = 'Completed on'; Type = 'date'; Optional = $true }
+        @{ Prop = 'SnoozeUntil'; Label = 'Snoozed until'; Type = 'datetime'; Optional = $true }
+        @{ Prop = 'Created'; Label = 'Added on'; Type = 'date' }
+        @{ Prop = 'Notes'; Label = 'Details'; Type = 'multiline' }
+    )
+}
+
+function Show-ItemEditor($obj) {
+    if (-not $obj) { return }
+    $kind   = Get-ItemKind $obj
+    $fields = @(Get-EditorFields $kind)
+    foreach ($f in $fields) { if ($obj.PSObject.Properties.Name -notcontains $f.Prop) { $obj | Add-Member -NotePropertyName $f.Prop -NotePropertyValue $null } }
+
+    $dlg = New-Object System.Windows.Forms.Form
+    $dlg.Text = "$kind - all details"; $dlg.FormBorderStyle = 'FixedDialog'; $dlg.StartPosition = 'CenterParent'
+    $dlg.MinimizeBox = $false; $dlg.MaximizeBox = $false; $dlg.ShowInTaskbar = $false
+    $dlg.Font = $form.Font; $dlg.BackColor = [System.Drawing.Color]::White
+
+    $controls = @{}
+    $projIds = @($null)
+    $y = 16
+    foreach ($f in $fields) {
+        $lbl = New-Object System.Windows.Forms.Label
+        $lbl.Text = $f.Label; $lbl.AutoSize = $false; $lbl.Size = New-Object System.Drawing.Size(120, 24)
+        $lbl.Location = New-Object System.Drawing.Point(16, ($y + 3)); $lbl.ForeColor = $secText
+        $dlg.Controls.Add($lbl)
+        $val = $obj.($f.Prop)
+        switch ($f.Type) {
+            'text' {
+                $c = New-Object System.Windows.Forms.TextBox
+                $c.Width = 380; $c.Text = [string]$val; $h = 26
+            }
+            'multiline' {
+                $c = New-Object System.Windows.Forms.TextBox
+                $c.Multiline = $true; $c.AcceptsReturn = $true; $c.ScrollBars = 'Vertical'
+                $c.Size = New-Object System.Drawing.Size(380, 150); $c.Text = [string]$val; $h = 156
+            }
+            'combo' {
+                $c = New-Object System.Windows.Forms.ComboBox
+                $c.DropDownStyle = 'DropDownList'; $c.Width = 240
+                [void]$c.Items.AddRange([object[]]@($f.Items))
+                $want = if ($f.Prop -eq 'Repeat' -and -not $val) { 'Does not repeat' } else { [string]$val }
+                if ($want -and -not $c.Items.Contains($want)) { [void]$c.Items.Add($want) }
+                if ($want) { $c.SelectedItem = $want } elseif ($c.Items.Count) { $c.SelectedIndex = 0 }
+                $h = 26
+            }
+            'project' {
+                $c = New-Object System.Windows.Forms.ComboBox
+                $c.DropDownStyle = 'DropDownList'; $c.Width = 240
+                [void]$c.Items.Add('(No project)')
+                foreach ($p in @($script:Projects | Sort-Object Name)) { [void]$c.Items.Add([string]$p.Name); $projIds += $p.Id }
+                $i = [array]::IndexOf($projIds, $val)
+                $c.SelectedIndex = if ($val -and $i -gt 0) { $i } else { 0 }
+                $h = 26
+            }
+            'bool' {
+                $c = New-Object System.Windows.Forms.CheckBox
+                $c.Text = ''; $c.AutoSize = $true; $c.Checked = [bool]$val; $h = 26
+            }
+            { $_ -in 'date', 'datetime' } {
+                $c = New-Object System.Windows.Forms.DateTimePicker
+                $c.Format = 'Custom'
+                $c.CustomFormat = if ($f.Type -eq 'datetime') { 'ddd M/d/yyyy   h:mm tt' } else { 'ddd M/d/yyyy' }
+                $c.Width = 240
+                if ($f.Optional) { $c.ShowCheckBox = $true }
+                if ($val) { try { $c.Value = [datetime]$val } catch { } } else { $c.Value = (Get-Date).Date }
+                if ($f.Optional) { $c.Checked = [bool]$val }
+                $h = 26
+            }
+        }
+        $c.Location = New-Object System.Drawing.Point(140, $y)
+        $dlg.Controls.Add($c)
+        $controls[$f.Prop] = $c
+        $y += $h + 8
+    }
+    $hint = New-Object System.Windows.Forms.Label
+    $hint.Text = 'Untick a date to leave it empty.'; $hint.AutoSize = $true
+    $hint.ForeColor = [System.Drawing.Color]::FromArgb(120, 120, 120); $hint.Location = New-Object System.Drawing.Point(140, $y)
+    $dlg.Controls.Add($hint)
+    $y += 30
+
+    $ok = New-Object System.Windows.Forms.Button
+    $ok.Text = 'Save'; $ok.Width = 90; $ok.DialogResult = 'OK'; $ok.Location = New-Object System.Drawing.Point(334, $y)
+    $cancel = New-Object System.Windows.Forms.Button
+    $cancel.Text = 'Cancel'; $cancel.Width = 90; $cancel.DialogResult = 'Cancel'; $cancel.Location = New-Object System.Drawing.Point(430, $y)
+    Set-FlatButton $ok -Primary; Set-FlatButton $cancel
+    $dlg.Controls.AddRange(@($ok, $cancel)); $dlg.CancelButton = $cancel
+    $dlg.ClientSize = New-Object System.Drawing.Size(540, ($y + 44))
+
+    $answer = $dlg.ShowDialog($form)
+    if ($answer -ne 'OK') { $dlg.Dispose(); return }
+
+    $wasDone = [bool]$obj.Done; $wasAnswered = [bool]$obj.Answered; $oldSnooze = $obj.SnoozeUntil
+    foreach ($f in $fields) {
+        $c = $controls[$f.Prop]
+        switch ($f.Type) {
+            'text'      { $v = $c.Text.Trim(); if ($f.Prop -in 'Title', 'Name' -and -not $v) { $v = $obj.($f.Prop) } }
+            'multiline' { $v = $c.Text }
+            'combo'     { $v = [string]$c.SelectedItem; if ($f.Prop -eq 'Repeat' -and $v -eq 'Does not repeat') { $v = $null } }
+            'project'   { $v = if ($c.SelectedIndex -gt 0) { $projIds[$c.SelectedIndex] } else { $null } }
+            'bool'      { $v = [bool]$c.Checked }
+            'date'      { $v = if ($f.Optional -and -not $c.Checked) { $null } else { $c.Value.ToString('yyyy-MM-dd') } }
+            'datetime'  { $v = if ($f.Optional -and -not $c.Checked) { $null } else { $c.Value.ToString('yyyy-MM-ddTHH:mm:ss') } }
+        }
+        $obj.($f.Prop) = $v
+    }
+    $dlg.Dispose()
+
+    # Keep the related fields consistent
+    switch ($kind) {
+        'Task' {
+            if ($obj.Done) {
+                if (-not $obj.DoneDate) { $obj.DoneDate = (Get-Date).ToString('yyyy-MM-dd') }
+                $obj.SnoozeUntil = $null
+                $obj | Add-Member -NotePropertyName Missed -NotePropertyValue $false -Force
+            } else { $obj.DoneDate = $null }
+            if ($obj.SnoozeUntil -ne $oldSnooze) { $obj | Add-Member -NotePropertyName AutoSnooze -NotePropertyValue $false -Force }
+            if ($obj.Repeat -and -not $obj.Due) { $obj.Due = (Get-Date).ToString('yyyy-MM-dd') }
+            if ($obj.Done -and -not $wasDone -and $obj.Repeat -and -not $obj.NextId) { [void](New-NextOccurrence $obj) }
+            if ($obj.Section -and $script:Sections -notcontains $obj.Section) { [void]$script:Sections.Add([string]$obj.Section) }
+            Sync-LaterCopies $obj 'Tasks' @('Done', 'DoneDate', 'SnoozeUntil', 'NextId')
+        }
+        'Comment' { }
+        'Question' {
+            if ($obj.Answered) { if (-not $obj.AnsweredDate) { $obj.AnsweredDate = (Get-Date).ToString('yyyy-MM-dd') } }
+            else { $obj.AnsweredDate = $null }
+            Sync-LaterCopies $obj 'Questions' @('Answered', 'AnsweredDate')
+        }
+        'Project' { Refresh-ProjectCombo }
+    }
+    Save-Data
+    if ([object]::ReferenceEquals($script:DetailsTask, $obj)) { $script:LoadingDetails = $true; $detNotes.Text = [string]$obj.Notes; $script:LoadingDetails = $false }
+    Request-Refresh
+    $statusLabel.Text = "$kind updated."
+}
+
+# The item under a context menu: the first selected row of the list it was opened on
+function Get-MenuItemTag($menu) {
+    $src = $menu.SourceControl
+    if ($src -is [System.Windows.Forms.ListView] -and $src.SelectedItems.Count) { return $src.SelectedItems[0].Tag }
+    $null
 }
 
 function Refresh-All { Refresh-Main; Refresh-Projects; Refresh-Questions; Refresh-Leave; Refresh-Snoozed; Refresh-Report; Update-Status; Sync-Details }
@@ -3949,6 +4147,16 @@ $exportReportBtn.Add_Click({ Export-Report })
 $reportList.Add_Resize({ Set-ColumnWidths $reportList $ReportCols ($reportList.ClientSize.Width) })
 $projList.Add_SelectedIndexChanged({ Refresh-ProjectTasks })
 $projList.Add_DoubleClick({ Edit-Project })
+$projMenu = New-Object System.Windows.Forms.ContextMenuStrip
+$projMenu.Items.AddRange(@(
+    (New-MenuItem 'View / edit all details...' { $p = Get-SelectedProject; if ($p) { Show-ItemEditor $p } }),
+    (New-Object System.Windows.Forms.ToolStripSeparator),
+    (New-MenuItem 'Edit project...' { Edit-Project }),
+    (New-MenuItem 'Add task to project' { Add-TaskToSelectedProject }),
+    (New-MenuItem 'Delete project' { Remove-Project })
+))
+$projMenu.Add_Opening({ if (-not (Get-SelectedProject)) { $_.Cancel = $true } })
+$projList.ContextMenuStrip = $projMenu
 $projList.Add_KeyDown({ if ($_.KeyCode -eq 'Delete') { Remove-Project } elseif ($_.KeyCode -eq 'F2') { Edit-Project } })
 $projList.Add_Resize({ Resize-Projects })
 $projTaskList.Add_Resize({ Resize-Projects })
