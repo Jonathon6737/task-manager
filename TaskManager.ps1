@@ -1,5 +1,5 @@
 <#
-  TaskManager.ps1  (Task Manager v1.8) - a no-install task manager GUI for Windows PowerShell 5.1 / PowerShell 7 on Windows.
+  TaskManager.ps1  (Task Manager v1.9) - a no-install task manager GUI for Windows PowerShell 5.1 / PowerShell 7 on Windows.
   Uses only built-in .NET WinForms. Tasks are saved to $HOME\TaskManager.json. An older $HOME\PSTasks.json is copied over
   automatically the first time (the old file is left in place as a backup).
 
@@ -79,7 +79,7 @@ if (-not $owned) {
 }
 
 $AppName          = 'Task Manager'
-$AppVersion       = '1.8'                                 # shown in the window title
+$AppVersion       = '1.9'                                 # shown in the window title
 $AppTitle         = "$AppName v$AppVersion"
 $DataFile         = Join-Path $HOME 'TaskManager.json'
 $OldDataFile      = Join-Path $HOME 'PSTasks.json'          # name used by earlier versions
@@ -724,6 +724,9 @@ $periodBox.DropDownStyle = 'DropDownList'; $periodBox.Width = 110
 $repShowComments = New-Object System.Windows.Forms.CheckBox
 $repShowComments.Text = 'Show comments'; $repShowComments.AutoSize = $true; $repShowComments.Margin = '4,6,12,0'
 $repShowComments.Checked = $true                                                # on by default
+$repShowSnoozed = New-Object System.Windows.Forms.CheckBox
+$repShowSnoozed.Text = 'Show snoozed'; $repShowSnoozed.AutoSize = $true; $repShowSnoozed.Margin = '4,6,12,0'
+$repShowSnoozed.Checked = $true                                                 # on by default
 $onlyDone = New-Object System.Windows.Forms.CheckBox
 $onlyDone.Text = 'Only show completed'; $onlyDone.AutoSize = $true; $onlyDone.Margin = '12,6,12,0'
 $reportGroupLbl = New-Object System.Windows.Forms.Label
@@ -739,8 +742,8 @@ $reportDetailsBox.DropDownStyle = 'DropDownList'; $reportDetailsBox.Width = 100
 $copyReportBtn   = New-BarButton 'Copy report' 95
 $exportReportBtn = New-BarButton 'Export CSV...' 100
 $reportBar.Controls.AddRange(@($periodLbl, $periodBox, $reportGroupLbl, $reportGroupBox, $reportDetailsLbl, $reportDetailsBox,
-                               $onlyDone, $repShowComments, $copyReportBtn, $exportReportBtn))
-$reportBar.SetFlowBreak($repShowComments, $true)                       # Copy report / Export CSV on their own line below
+                               $onlyDone, $repShowComments, $repShowSnoozed, $copyReportBtn, $exportReportBtn))
+$reportBar.SetFlowBreak($repShowSnoozed, $true)                       # Copy report / Export CSV on their own line below
 $copyReportBtn.Margin = '4,4,3,4'
 
 $reportSummary = New-Object System.Windows.Forms.Label
@@ -2770,11 +2773,17 @@ function Get-Report {
                    Sort-Object @{ Expression = { [datetime]$_.DoneDate }; Descending = $true }, @{ Expression = { [string]$_.Title } })
     $open = @()
     if (-not $onlyDone.Checked) {
+        $showSnz = [bool]$repShowSnoozed.Checked
+        $snoozedThen = if ($showSnz) { Get-SnoozedDuringIds $r } else { @{} }
         $open = @(Sort-Tasks @($pool | Where-Object {
-            -not $_.Done -and -not $_.IsComment -and -not $_.Missed -and (Test-Match $_) -and (
+            $isSnz = Test-Snoozed $_
+            -not $_.Done -and -not $_.IsComment -and -not $_.Missed -and (Test-Match $_) -and
+            ($showSnz -or -not $isSnz) -and (
                 (Test-InRange $_.Created $r) -or (Test-InRange $_.Due $r) -or ($_.Due -and [datetime]$_.Due -lt $today) -or
                 # still snoozed (however long ago): shown in any period from when it was added onwards
-                ((Test-Snoozed $_) -and -not $_.AutoSnooze -and (-not $_.Created -or ([datetime]$_.Created).Date -le $r.End)))
+                ($showSnz -and $isSnz -and -not $_.AutoSnooze -and (-not $_.Created -or ([datetime]$_.Created).Date -le $r.End)) -or
+                # snoozed during the period (seen in that week's own copy), even if it came back or was snoozed again since
+                $snoozedThen.ContainsKey([string]$_.Id))
         }))
     }
     # Questions: answered during the period, plus (unless "Only show completed") those still open
@@ -2799,6 +2808,22 @@ function Get-ReportComments($r) {
         foreach ($t in $script:Weeks[$k].Tasks) { if ($t.IsComment -and (Test-Match $t)) { $latest[[string]$t.Id] = $t } }
     }
     @($latest.Values | Sort-Object { [string]$_.Created }, { [string]$_.Title })
+}
+
+# Tasks that were snoozed at some point during a report period: each week keeps its own copy of a
+# task, so a week that overlaps the period still shows the snooze it had then.
+function Get-SnoozedDuringIds($r) {
+    $ids = @{}
+    foreach ($k in @($script:Weeks.Keys)) {
+        $ws = [datetime]$k
+        if ($ws -gt $r.End -or $ws.AddDays(6) -lt $r.Start) { continue }
+        foreach ($t in $script:Weeks[$k].Tasks) {
+            if ($t.SnoozeUntil -and -not $t.AutoSnooze -and -not $t.IsComment -and -not $t.Done) {
+                try { if (([datetime]$t.SnoozeUntil) -ge $r.Start) { $ids[[string]$t.Id] = $true } } catch { }
+            }
+        }
+    }
+    $ids
 }
 
 function Get-ReportLeaveDays($rep) {
@@ -4139,6 +4164,7 @@ $onlyDone.Add_CheckedChanged({ Refresh-Report })
 $reportGroupBox.Add_SelectedIndexChanged({ Refresh-Report })
 $reportDetailsBox.Add_SelectedIndexChanged({ Refresh-Report })
 $repShowComments.Add_CheckedChanged({ Refresh-Report })
+$repShowSnoozed.Add_CheckedChanged({ Refresh-Report })
 # Re-wrap full details shortly after the report is resized
 $reportWrapTimer = New-Object System.Windows.Forms.Timer
 $reportWrapTimer.Interval = 300
