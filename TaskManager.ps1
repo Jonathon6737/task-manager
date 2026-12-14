@@ -1,5 +1,5 @@
 <#
-  TaskManager.ps1  (Task Manager v1.9) - a no-install task manager GUI for Windows PowerShell 5.1 / PowerShell 7 on Windows.
+  TaskManager.ps1  (Task Manager v1.10) - a no-install task manager GUI for Windows PowerShell 5.1 / PowerShell 7 on Windows.
   Uses only built-in .NET WinForms. Tasks are saved to $HOME\TaskManager.json. An older $HOME\PSTasks.json is copied over
   automatically the first time (the old file is left in place as a backup).
 
@@ -79,7 +79,7 @@ if (-not $owned) {
 }
 
 $AppName          = 'Task Manager'
-$AppVersion       = '1.9'                                 # shown in the window title
+$AppVersion       = '1.10'                                 # shown in the window title
 $AppTitle         = "$AppName v$AppVersion"
 $DataFile         = Join-Path $HOME 'TaskManager.json'
 $OldDataFile      = Join-Path $HOME 'PSTasks.json'          # name used by earlier versions
@@ -112,13 +112,20 @@ function ConvertTo-DateText($v, [switch]$WithTime) {
     try { return ([datetime]$v).ToString($fmt) } catch { return $null }
 }
 
+# Set a field on a task even if this record doesn't have it yet (records made before a field existed)
+function Set-Field($obj, [string]$name, $value) {
+    if ($obj.PSObject.Properties.Name -contains $name) { $obj.$name = $value }
+    else { $obj | Add-Member -NotePropertyName $name -NotePropertyValue $value }
+}
+
 function Repair-Task($t) {
     foreach ($p in 'Id', 'Section', 'Priority', 'Due', 'Done', 'DoneDate', 'SnoozeUntil', 'Created', 'Notes', 'ProjectId', 'Repeat', 'NextId', 'AutoSnooze', 'IsComment', 'Missed', 'MissedDate') {
         if ($t.PSObject.Properties.Name -notcontains $p) { $t | Add-Member -NotePropertyName $p -NotePropertyValue $null }
     }
     if (-not $t.Id)       { $t.Id = [guid]::NewGuid().ToString() }
     if (-not $t.Section)  { $t.Section = [string]$script:Sections[0] }
-    if (-not $t.Priority) { $t.Priority = 'Normal' }
+    if ($t.IsComment) { $t.Priority = $null }                          # comments have no priority
+    elseif (-not $t.Priority) { $t.Priority = 'Normal' }
     $t.Done        = [bool]$t.Done
     $t.IsComment   = [bool]$t.IsComment
     $t.Missed      = [bool]$t.Missed
@@ -1490,7 +1497,7 @@ function New-NextOccurrence($t, [switch]$CurrentPeriod) {
     $showFrom = Get-RepeatPeriodStart $t.Repeat $next
     if ($showFrom -gt (Get-Date)) {
         $copy.SnoozeUntil = $showFrom.ToString('yyyy-MM-ddTHH:mm:ss')
-        $copy.AutoSnooze = $true
+        Set-Field $copy 'AutoSnooze' $true
     }
     $copy.Created = $today.ToString('yyyy-MM-dd')
     $list = Get-TaskWeekList $t
@@ -1541,8 +1548,8 @@ function Update-RepeatingTasks {
         if (Test-Snoozed $t) { continue }                                  # upcoming or snoozed: leave it alone
         $due = [datetime]$t.Due
         if ((Get-RepeatPeriodStart $t.Repeat $due) -ge (Get-RepeatPeriodStart $t.Repeat $today)) { continue }   # still its period
-        $t.Missed = $true
-        $t.MissedDate = $today.ToString('yyyy-MM-dd')
+        Set-Field $t 'Missed' $true
+        Set-Field $t 'MissedDate' $today.ToString('yyyy-MM-dd')
         if (-not $t.NextId) { [void](New-NextOccurrence $t -CurrentPeriod) }
         $changed = $true
     }
@@ -1623,14 +1630,14 @@ function Snooze-Selected([string]$opt) {
     $until = Get-SnoozeTime $opt
     if (-not $until) { return }
     if ($until -le (Get-Date)) { $statusLabel.Text = 'Pick a time in the future.'; return }
-    foreach ($t in $sel) { $t.SnoozeUntil = $until.ToString('yyyy-MM-ddTHH:mm:ss'); $t.Done = $false; $t.DoneDate = $null; $t.AutoSnooze = $false }
+    foreach ($t in $sel) { $t.SnoozeUntil = $until.ToString('yyyy-MM-ddTHH:mm:ss'); $t.Done = $false; $t.DoneDate = $null; Set-Field $t 'AutoSnooze' $false }
     Save-Data; Request-Refresh
     $statusLabel.Text = "Snoozed $($sel.Count) task(s) until $($until.ToString('ddd M/d h:mm tt'))."
 }
 
 function Unsnooze-Selected {
     $sel = Get-SelectionOrHint; if (-not $sel.Count) { return }
-    foreach ($t in $sel) { $t.SnoozeUntil = $null; $t.AutoSnooze = $false }
+    foreach ($t in $sel) { $t.SnoozeUntil = $null; Set-Field $t 'AutoSnooze' $false }
     Save-Data; Request-Refresh
 }
 
@@ -1738,7 +1745,7 @@ function Wake-Snoozed {
     if ($woken.Count) {
         # Upcoming repeating tasks just appear; only tasks you snoozed get a notification
         $notify = @($woken | Where-Object { -not $_.AutoSnooze })
-        foreach ($t in $woken) { $t.SnoozeUntil = $null; $t.AutoSnooze = $false }
+        foreach ($t in $woken) { $t.SnoozeUntil = $null; Set-Field $t 'AutoSnooze' $false }
         Save-Data; Request-Refresh
         if ($notify.Count) { Show-Notice 'Back from snooze' ((@($notify | ForEach-Object { $_.Title }) | Select-Object -First 5) -join "`n") }
     }
@@ -3545,7 +3552,7 @@ function Add-Question {
         Id = [guid]::NewGuid().ToString(); Kind = 'Question'; Title = $text; Ask = $qAsk.Text.Trim()
         Notes = ''; Answered = $false; AnsweredDate = $null; Created = (Get-Date).ToString('yyyy-MM-dd')
     }
-    [void]$script:Questions.Add($q)
+    [void]$script:Questions.Add((Repair-Question $q))
     $script:SelectQuestionId = $q.Id
     Save-Data
     $qText.Clear(); $qText.Focus()                                     # keep "Who to ask" for the next one
@@ -4101,11 +4108,11 @@ $addBtn.Add_Click({
     if (-not $title) { $titleBox.Focus(); return }
     $section = if ($sectionBox.SelectedItem) { [string]$sectionBox.SelectedItem } else { [string]$script:Sections[0] }
     if ($commentChk.Checked) {                                         # a comment: just text in a section
-        [void]$script:Tasks.Add([pscustomobject]@{
+        [void]$script:Tasks.Add((Repair-Task ([pscustomobject]@{
             Id = [guid]::NewGuid().ToString(); Title = $title; Section = $section; IsComment = $true
             Priority = $null; Due = $null; Done = $false; DoneDate = $null; SnoozeUntil = $null; Notes = ''
             ProjectId = $null; Repeat = $null; NextId = $null; AutoSnooze = $false; Created = (Get-Date).ToString('yyyy-MM-dd')
-        })
+        })))
         Expand-SectionPath $section
         if (-not $showComments.Checked) { $showComments.Checked = $true }
         Save-Data
@@ -4116,7 +4123,7 @@ $addBtn.Add_Click({
     }
     if (-not (Confirm-NewTask $title)) { return }
     $due = if ($duePicker.Checked) { $duePicker.Value.ToString('yyyy-MM-dd') } else { $null }
-    [void]$script:Tasks.Add([pscustomobject]@{
+    [void]$script:Tasks.Add((Repair-Task ([pscustomobject]@{
         Id          = [guid]::NewGuid().ToString()
         Title       = $title
         Section     = $section
@@ -4130,7 +4137,7 @@ $addBtn.Add_Click({
         Repeat      = $(if ($repeatBox.SelectedIndex -gt 0) { [string]$repeatBox.SelectedItem } else { $null })
         NextId      = $null
         Created     = (Get-Date).ToString('yyyy-MM-dd')
-    })
+    })))
     Expand-SectionPath $section                                                         # show where it went
     Save-Data
     $titleBox.Clear(); $duePicker.Checked = $false; $prio.SelectedItem = 'Normal'; $repeatBox.SelectedIndex = 0
