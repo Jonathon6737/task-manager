@@ -1,5 +1,5 @@
 <#
-  TaskManager.ps1  (Task Manager v1.12)
+  TaskManager.ps1  (Task Manager v1.13)
   A task manager for Windows written in PowerShell. It needs no installs and no admin rights: it only uses
   the Windows Forms library built into Windows. Runs in Windows PowerShell 5.1 and PowerShell 7 on Windows.
 
@@ -114,7 +114,7 @@ if (-not $owned) {
 }
 
 $AppName          = 'Task Manager'
-$AppVersion       = '1.12'                                 # shown in the window title
+$AppVersion       = '1.13'                                 # shown in the window title
 $AppTitle         = "$AppName v$AppVersion"
 $DataFile         = Join-Path $HOME 'TaskManager.json'
 $OldDataFile      = Join-Path $HOME 'PSTasks.json'          # name used by earlier versions
@@ -125,6 +125,7 @@ $script:Projects  = New-Object System.Collections.ArrayList
 $script:Questions = New-Object System.Collections.ArrayList
 $script:Leave     = @{}                                      # the viewed week's leave: date (yyyy-MM-dd) -> @{ Part; Note }
 $script:Weeks     = @{}                                     # week key (Sunday, yyyy-MM-dd) -> that week's data
+$script:Deleted   = @{}                                     # Ids of deleted tasks, so older weeks' copies don't bring them back
 $script:ViewWeek  = $null
 $script:ProjectComboIds = @()
 $script:SelectProjectId = $null
@@ -278,7 +279,7 @@ function Get-TaskPool([string]$upTo) {
     $latest = @{}
     foreach ($k in @($script:Weeks.Keys | Sort-Object)) {
         if ($upTo -and $k -gt $upTo) { continue }
-        foreach ($t in $script:Weeks[$k].Tasks) { $latest[[string]$t.Id] = $t }
+        foreach ($t in $script:Weeks[$k].Tasks) { if (-not $script:Deleted.ContainsKey([string]$t.Id)) { $latest[[string]$t.Id] = $t } }
     }
     @($latest.Values)
 }
@@ -311,6 +312,7 @@ function Load-Data {
     if ($null -ne $data -and -not ($data -is [array]) -and $data.PSObject.Properties.Name -contains 'Version') {
         if ($data.Collapsed) { foreach ($p in $data.Collapsed.PSObject.Properties) { $script:Collapsed[$p.Name] = [bool]$p.Value } }
         if ($data.GroupBy)   { $script:GroupBy = [string]$data.GroupBy }
+        if ($data.PSObject.Properties.Name -contains 'DeletedIds') { foreach ($d in @($data.DeletedIds)) { if ($d) { $script:Deleted[[string]$d] = $true } } }
         if ($data.PSObject.Properties.Name -contains 'Settings' -and $data.Settings) {
             foreach ($sp in $data.Settings.PSObject.Properties) { $script:Settings[$sp.Name] = $sp.Value }
         }
@@ -404,6 +406,7 @@ function Save-Data {
         GroupBy   = $script:GroupBy
         Settings  = $script:Settings
         Collapsed = $script:Collapsed
+        DeletedIds = @($script:Deleted.Keys)
         Weeks     = $weeks
     }
     # Write to a temporary file first, then swap it in, so a crash mid-save can't leave a half-written file
@@ -1547,7 +1550,7 @@ function Get-RepeatPeriodStart([string]$repeat, [datetime]$due) {
 }
 
 # Creates the next copy of a repeating task (-CurrentPeriod: the one for this day/week/month/year)
-function New-NextOccurrence($t, [switch]$CurrentPeriod) {
+function New-NextOccurrence($t, [switch]$CurrentPeriod, $IntoList = $null) {
     if (-not $t.Repeat) { return $null }
     $today = (Get-Date).Date
     $base  = if ($t.Due) { [datetime]$t.Due } else { $today }
@@ -1573,9 +1576,11 @@ function New-NextOccurrence($t, [switch]$CurrentPeriod) {
         Set-Field $copy 'AutoSnooze' $true
     }
     $copy.Created = $today.ToString('yyyy-MM-dd')
-    $list = Get-TaskWeekList $t
-    foreach ($k in @($script:Weeks.Keys | Sort-Object -Descending)) {       # newest week that has this task
-        if (@($script:Weeks[$k].Tasks | Where-Object { $_.Id -eq $t.Id }).Count) { $list = $script:Weeks[$k].Tasks; break }
+    if ($null -ne $IntoList) { $list = $IntoList }
+    else {
+        # Normally the current week, so it's seen and wakes up; otherwise the newest week that has this task
+        $thisKey = Get-ThisWeekKey
+        $list = if ($script:Weeks.ContainsKey($thisKey)) { $script:Weeks[$thisKey].Tasks } else { Get-TaskWeekList $t }
     }
     [void]$list.Add($copy)
     $t.NextId = $copy.Id
@@ -1614,9 +1619,38 @@ function Test-FinishedBeforeView($t, [string]$doneProp = 'Done', [string]$datePr
 # ---------------------------------------------------------------------
 $script:LastRepeatCheck = $null
 # Marks repeating tasks whose period has passed as Missed and creates the current period's copy
+# Makes sure every repeating task has its current copy in THIS week:
+#  - the open copy is stuck in an older week (e.g. it wasn't carried over)  -> copy it into this week
+#  - the last copy is done or missed and nothing comes after it              -> make the next one
+# Stopping a series: set Repeat to "Does not repeat", or delete it (deleted tasks are remembered).
+function Repair-RepeatSeries {
+    $curKey = Get-ThisWeekKey
+    if (-not $script:Weeks.ContainsKey($curKey)) { return $false }
+    $curList = $script:Weeks[$curKey].Tasks
+    $pool = @(Get-TaskPool)                                            # latest copy of each task, deleted ones left out
+    $byId = @{}
+    foreach ($t in $pool) { $byId[[string]$t.Id] = $t }
+    $changed = $false
+    foreach ($t in $pool) {
+        if (-not $t.Repeat -or $t.IsComment) { continue }
+        if ($t.NextId -and ($byId.ContainsKey([string]$t.NextId) -or $script:Deleted.ContainsKey([string]$t.NextId))) { continue }   # not the end of its series
+        $here = @($curList | Where-Object { $_.Id -eq $t.Id })[0]
+        if (-not $t.Done -and -not $t.Missed) {
+            if (-not $here) { [void]$curList.Add((Copy-Record $t)); $changed = $true }   # bring the open one into this week
+            continue
+        }
+        $src = if ($here) { $here } else { $t }
+        if (New-NextOccurrence $src -CurrentPeriod -IntoList $curList) {
+            if (-not [object]::ReferenceEquals($src, $t)) { $t.NextId = $src.NextId }
+            $changed = $true
+        }
+    }
+    $changed
+}
+
 function Update-RepeatingTasks {
     $today = (Get-Date).Date
-    $changed = $false
+    $changed = [bool](Repair-RepeatSeries)
     foreach ($t in @(Get-CurrentWeekTasks)) {
         if (-not $t.Repeat -or $t.Done -or $t.Missed -or $t.IsComment -or -not $t.Due) { continue }
         if (Test-Snoozed $t) { continue }                                  # upcoming or snoozed: leave it alone
@@ -1650,11 +1684,12 @@ function Toggle-Done {
             $t.SnoozeUntil = $null
             if ($t.Repeat -and -not $t.NextId) { $n = New-NextOccurrence $t; if ($n) { $made += $n } }
         } elseif ($t.NextId) {
-            # Un-ticked: take back the next one we made, if it hasn't been touched
-            $list = Get-TaskWeekList $t
-            for ($i = $list.Count - 1; $i -ge 0; $i--) {
-                $x = $list[$i]
-                if ($x.Id -eq $t.NextId -and -not $x.Done -and (-not $x.SnoozeUntil -or $x.AutoSnooze)) { $list.RemoveAt($i) }
+            # Un-ticked: take back the next one we made (from whichever week has it), if it hasn't been touched
+            foreach ($w in @($script:Weeks.Values)) {
+                for ($i = $w.Tasks.Count - 1; $i -ge 0; $i--) {
+                    $x = $w.Tasks[$i]
+                    if ($x.Id -eq $t.NextId -and -not $x.Done -and (-not $x.SnoozeUntil -or $x.AutoSnooze)) { $w.Tasks.RemoveAt($i) }
+                }
             }
             $t.NextId = $null
         }
@@ -1726,7 +1761,8 @@ function Remove-Selected {
     $sel = Get-SelectionOrHint; if (-not $sel.Count) { return }
     $answer = [System.Windows.Forms.MessageBox]::Show("Delete $($sel.Count) task(s)?", 'Confirm', 'YesNo', 'Question')
     if ($answer -ne 'Yes') { return }
-    # Remove exactly these task records, from whichever week holds them
+    # Remove exactly these task records, from whichever week holds them, and remember them as deleted
+    foreach ($t in $sel) { $script:Deleted[[string]$t.Id] = $true }
     foreach ($w in @($script:Weeks.Values)) {
         for ($i = $w.Tasks.Count - 1; $i -ge 0; $i--) {
             foreach ($t in $sel) { if ([object]::ReferenceEquals($w.Tasks[$i], $t)) { $w.Tasks.RemoveAt($i); break } }
@@ -2939,7 +2975,7 @@ function Get-ReportComments($r) {
     foreach ($k in @($script:Weeks.Keys | Sort-Object)) {
         $ws = [datetime]$k
         if ($ws -gt $r.End -or $ws.AddDays(6) -lt $r.Start) { continue }
-        foreach ($t in $script:Weeks[$k].Tasks) { if ($t.IsComment -and (Test-Match $t)) { $latest[[string]$t.Id] = $t } }
+        foreach ($t in $script:Weeks[$k].Tasks) { if ($t.IsComment -and -not $script:Deleted.ContainsKey([string]$t.Id) -and (Test-Match $t)) { $latest[[string]$t.Id] = $t } }
     }
     @($latest.Values | Sort-Object { [string]$_.Created }, { [string]$_.Title })
 }
@@ -4204,6 +4240,7 @@ function Show-ItemEditor($obj) {
     # Keep the related fields consistent
     switch ($kind) {
         'Task' {
+            if ($obj.DoneDate -and -not $obj.Done) { $obj.Done = $true }   # a "Completed on" date means it's completed
             if ($obj.Done) {
                 if (-not $obj.DoneDate) { $obj.DoneDate = (Get-Date).ToString('yyyy-MM-dd') }
                 $obj.SnoozeUntil = $null
@@ -4217,6 +4254,7 @@ function Show-ItemEditor($obj) {
         }
         'Comment' { }
         'Question' {
+            if ($obj.AnsweredDate -and -not $obj.Answered) { $obj.Answered = $true }
             if ($obj.Answered) { if (-not $obj.AnsweredDate) { $obj.AnsweredDate = (Get-Date).ToString('yyyy-MM-dd') } }
             else { $obj.AnsweredDate = $null }
             Sync-LaterCopies $obj 'Questions' @('Answered', 'AnsweredDate')
