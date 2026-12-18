@@ -8,6 +8,12 @@ A task manager for Windows written in PowerShell. It needs no installs and no ad
 powershell -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File .\TaskManager.ps1
 ```
 
+To keep your data somewhere else, such as a synced or shared folder, add `-DataFile` with a file or folder path:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File .\TaskManager.ps1 -DataFile "D:\Work\TaskManager.json"
+```
+
 You can also open the script in Notepad, copy everything, and paste it into a PowerShell window. It works in Windows PowerShell 5.1 and PowerShell 7 on Windows.
 
 ## Features
@@ -24,7 +30,9 @@ You can also open the script in Notepad, copy everything, and paste it into a Po
 
 ## Your data
 
-Everything is saved to `TaskManager.json` in your user folder (`%USERPROFILE%`). The data file is not part of this repo.
+Everything is saved to `TaskManager.json` in your user folder (`%USERPROFILE%`), or to the `-DataFile` path if you give one. The data file is not part of this repo.
+
+A backup is saved every day at 6 AM, in the same folder as the data file unless you choose another folder in **Settings**. The newest 60 are kept. **Settings** also has **Back up now** and **Restore from backup**.
 
 ## Reading the code
 

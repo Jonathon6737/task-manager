@@ -1,11 +1,12 @@
 <#
-  TaskManager.ps1  (Task Manager v1.14)
+  TaskManager.ps1  (Task Manager v1.15)
   A task manager for Windows written in PowerShell. It needs no installs and no admin rights: it only uses
   the Windows Forms library built into Windows. Runs in Windows PowerShell 5.1 and PowerShell 7 on Windows.
 
   Run:   powershell -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File .\TaskManager.ps1
          (or paste the whole script into a PowerShell window)
-  Data:  everything is saved to $HOME\TaskManager.json. Older files (PSTasks.json, and the format used before
+  Other file: add -DataFile "D:\Some\Folder\TaskManager.json" (or just a folder) to use a different save file.
+  Data:  everything is saved to $HOME\TaskManager.json (or the -DataFile path). Older files (PSTasks.json, and the format used before
          weeks were added) are converted automatically, and a backup copy is kept.
 
   =====================================================================================================
@@ -36,7 +37,9 @@
               Full (default). Copy report (formatted for Outlook/Word/Teams, plain text for Notepad) or
               Export CSV.
   Briefing  : a window listing open Critical and High tasks at startup and every day at a set time (6 AM).
-  Settings  : briefing on/off and time, what double-click does, and the snooze "morning" time.
+  Settings  : briefing on/off and time, what double-click does, the snooze "morning" time, and backups:
+              a copy of the save file every day at 6 AM (next to the save file unless you pick a folder),
+              plus Back up now and Restore from backup.
   Editing   : right-click any task, comment, question or project > "View / edit all details..." to change
               every field, including the dates it was added, completed, answered or snoozed until.
   Transfer  : right-click a task > Transfer... to hand it to someone (name optional). It's marked completed
@@ -96,16 +99,42 @@
     - $AppVersion near the top is the version shown in the window title.
 #>
 
+# Command line: -DataFile picks where the save file is (a file, or a folder to keep TaskManager.json in).
+#   powershell -File .\TaskManager.ps1 -DataFile "D:\Work\TaskManager.json"
+param([string]$DataFile)
+
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing, Microsoft.VisualBasic
 [System.Windows.Forms.Application]::EnableVisualStyles()
 
 # ---------------------------------------------------------------------
-#  Only one copy at a time (two copies saving the same file could overwrite each other's changes).
-#  Uses a named Windows mutex for your sign-in session; no admin needed.
-#  If a copy is already open, this one asks it to come to the front and then quits.
+#  Where the save file is: -DataFile if given (a folder means "TaskManager.json in that folder"),
+#  otherwise TaskManager.json in your user folder.
 # ---------------------------------------------------------------------
-$script:InstanceMutex = New-Object System.Threading.Mutex($false, 'Local\TaskManager.ps1.SingleInstance')
-$script:ShowSignal    = New-Object System.Threading.EventWaitHandle($false, [System.Threading.EventResetMode]::AutoReset, 'Local\TaskManager.ps1.Show')
+$script:CustomDataFile = [bool]$DataFile
+if ($DataFile) {
+    $DataFile = [Environment]::ExpandEnvironmentVariables($DataFile.Trim('"').Trim())
+    if (-not [System.IO.Path]::IsPathRooted($DataFile)) { $DataFile = Join-Path (Get-Location).Path $DataFile }
+    if ((Test-Path -LiteralPath $DataFile -PathType Container) -or $DataFile.EndsWith('\') -or $DataFile.EndsWith('/')) {
+        $DataFile = Join-Path $DataFile 'TaskManager.json'
+    }
+    $DataFile = [System.IO.Path]::GetFullPath($DataFile)
+    $dataDir = Split-Path -Parent $DataFile
+    if ($dataDir -and -not (Test-Path -LiteralPath $dataDir)) { [void](New-Item -ItemType Directory -Path $dataDir -Force) }
+} else {
+    $DataFile = Join-Path $HOME 'TaskManager.json'
+}
+
+# ---------------------------------------------------------------------
+#  Only one copy per save file at a time (two copies saving the same file could overwrite each other's
+#  changes). Uses a named Windows mutex for your sign-in session; no admin needed. Copies using
+#  different save files (-DataFile) can run side by side. If a copy with this file is already open,
+#  this one asks it to come to the front and then quits.
+# ---------------------------------------------------------------------
+$sha = [System.Security.Cryptography.SHA256]::Create()
+$fileTag = ([System.BitConverter]::ToString($sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($DataFile.ToLowerInvariant())))).Replace('-', '').Substring(0, 16)
+$sha.Dispose()
+$script:InstanceMutex = New-Object System.Threading.Mutex($false, "Local\TaskManager.ps1.$fileTag")
+$script:ShowSignal    = New-Object System.Threading.EventWaitHandle($false, [System.Threading.EventResetMode]::AutoReset, "Local\TaskManager.ps1.Show.$fileTag")
 $owned = $false
 try { $owned = $script:InstanceMutex.WaitOne(0) }
 catch [System.Threading.AbandonedMutexException] { $owned = $true }   # an earlier copy crashed; take over
@@ -116,10 +145,9 @@ if (-not $owned) {
 }
 
 $AppName          = 'Task Manager'
-$AppVersion       = '1.14'                                 # shown in the window title
+$AppVersion       = '1.15'                                 # shown in the window title
 $AppTitle         = "$AppName v$AppVersion"
-$DataFile         = Join-Path $HOME 'TaskManager.json'
-$OldDataFile      = Join-Path $HOME 'PSTasks.json'          # name used by earlier versions
+$OldDataFile      = Join-Path $HOME 'PSTasks.json'          # name used by earlier versions (only used with the default save file)
 $DefaultSections  = @('Focus', 'In progress', 'Waiting on others', 'Backlog')
 $script:Tasks     = New-Object System.Collections.ArrayList
 $script:Sections  = New-Object System.Collections.ArrayList
@@ -134,7 +162,8 @@ $script:SelectProjectId = $null
 $script:MainLists = New-Object System.Collections.ArrayList
 $script:Collapsed = @{}
 $script:GroupBy   = 'Section'
-$script:Settings  = @{ BriefingEnabled = $true; BriefingTime = '06:00'; LastBriefing = $null; DoubleClick = 'Rename'; SnoozeTime = '06:00' }
+$script:Settings  = @{ BriefingEnabled = $true; BriefingTime = '06:00'; LastBriefing = $null; DoubleClick = 'Rename'; SnoozeTime = '06:00'
+                       BackupFolder = ''; LastBackup = $null }      # BackupFolder empty = the save file's folder
 $DoubleClickChoices = @('Rename', 'Mark done / undone', 'Edit details')
 $script:MenuSection = $null
 $script:OpenEmpty  = @{}                                  # empty sections opened by a click (this session only)
@@ -305,7 +334,7 @@ function Load-Data {
     $script:Weeks = @{}; $script:Collapsed = @{}
     $data = $null
     # First run with the new file name: bring over tasks from the old file (kept as a backup)
-    if (-not (Test-Path $DataFile) -and (Test-Path $OldDataFile)) { Copy-Item -Path $OldDataFile -Destination $DataFile }
+    if (-not $script:CustomDataFile -and -not (Test-Path $DataFile) -and (Test-Path $OldDataFile)) { Copy-Item -Path $OldDataFile -Destination $DataFile }
     if (Test-Path $DataFile) {
         $raw = Get-Content $DataFile -Raw
         if ($raw -and $raw.Trim()) { $data = $raw | ConvertFrom-Json }
@@ -336,7 +365,7 @@ function Load-Data {
         }
     } elseif ($null -ne $data) {
         # Older file: keep a backup copy before it's rewritten in the weekly format
-        $backup = Join-Path $HOME 'TaskManager.before-weeks.json'
+        $backup = Join-Path (Split-Path -Parent $DataFile) 'TaskManager.before-weeks.json'
         if (-not (Test-Path $backup)) { Copy-Item -Path $DataFile -Destination $backup -ErrorAction SilentlyContinue }
         if ($data -is [array] -or $data.PSObject.Properties.Name -notcontains 'Tasks') {
             $rawWeeks += @{ Key = Get-ThisWeekKey; Sections = @(); Projects = @(); Tasks = @($data) }      # v1: plain list
@@ -992,6 +1021,32 @@ $snzNote.Location = New-Object System.Drawing.Point(16, 62); $snzNote.Size = New
 $snzNote.Text = 'Used by Tomorrow morning, Next Monday, In a week and In a month.'
 $grpSnooze.Controls.AddRange(@($snzLbl, $snzTime, $snzNote))
 $settingsTab.Controls.Add($grpSnooze)
+
+$grpBackup = New-Object System.Windows.Forms.GroupBox
+$grpBackup.Text = 'Backups'; $grpBackup.Font = $boldFont
+$grpBackup.Location = New-Object System.Drawing.Point(16, 446); $grpBackup.Size = New-Object System.Drawing.Size(600, 222)
+$bkLbl = New-Object System.Windows.Forms.Label
+$bkLbl.Text = 'A backup of your data is saved every day at 6:00 AM to:'; $bkLbl.Font = $form.Font; $bkLbl.AutoSize = $true
+$bkLbl.Location = New-Object System.Drawing.Point(16, 30)
+$bkFolder = New-Object System.Windows.Forms.TextBox
+$bkFolder.ReadOnly = $true; $bkFolder.Font = $form.Font; $bkFolder.Width = 400; $bkFolder.BackColor = [System.Drawing.Color]::White
+$bkFolder.Location = New-Object System.Drawing.Point(16, 54)
+$bkChange = New-Object System.Windows.Forms.Button
+$bkChange.Text = 'Change...'; $bkChange.Font = $form.Font; $bkChange.Width = 80; $bkChange.Location = New-Object System.Drawing.Point(424, 52)
+$bkDefault = New-Object System.Windows.Forms.Button
+$bkDefault.Text = 'Default'; $bkDefault.Font = $form.Font; $bkDefault.Width = 70; $bkDefault.Location = New-Object System.Drawing.Point(510, 52)
+$bkNow = New-Object System.Windows.Forms.Button
+$bkNow.Text = 'Back up now'; $bkNow.Font = $form.Font; $bkNow.Width = 120; $bkNow.Location = New-Object System.Drawing.Point(16, 96)
+$bkRestore = New-Object System.Windows.Forms.Button
+$bkRestore.Text = 'Restore from backup...'; $bkRestore.Font = $form.Font; $bkRestore.Width = 170; $bkRestore.Location = New-Object System.Drawing.Point(144, 96)
+$bkOpen = New-Object System.Windows.Forms.Button
+$bkOpen.Text = 'Open folder'; $bkOpen.Font = $form.Font; $bkOpen.Width = 100; $bkOpen.Location = New-Object System.Drawing.Point(322, 96)
+$bkInfo = New-Object System.Windows.Forms.Label
+$bkInfo.Font = $form.Font; $bkInfo.ForeColor = [System.Drawing.Color]::FromArgb(105, 105, 105)
+$bkInfo.Location = New-Object System.Drawing.Point(16, 136); $bkInfo.Size = New-Object System.Drawing.Size(570, 78)
+foreach ($b in @($bkChange, $bkDefault, $bkNow, $bkRestore, $bkOpen)) { Set-FlatButton $b }
+$grpBackup.Controls.AddRange(@($bkLbl, $bkFolder, $bkChange, $bkDefault, $bkNow, $bkRestore, $bkOpen, $bkInfo))
+$settingsTab.Controls.Add($grpBackup)
 
 # Docking order: Fill first, then the edges
 # Details pane on the right: notes for the selected task
@@ -3713,6 +3768,129 @@ function Load-SettingsUi {
     $script:LoadingSettings = $false
 }
 
+# =====================================================================
+#  Backups: a copy of the save file every day at 6:00 AM (or when the app next starts after 6),
+#  plus "Back up now" and "Restore from backup..." on the Settings page.
+#  Files are named TaskManager.backup-<date>.json; the newest 60 are kept.
+# =====================================================================
+$BackupKeep = 60
+function Get-BackupFolder {
+    $f = [string]$script:Settings.BackupFolder
+    if ($f) { $f } else { Split-Path -Parent $DataFile }
+}
+
+function Get-BackupFiles {
+    $dir = Get-BackupFolder
+    if (-not (Test-Path -LiteralPath $dir)) { return @() }
+    @(Get-ChildItem -LiteralPath $dir -Filter 'TaskManager.backup-*.json' -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending)
+}
+
+# Copies the save file into the backup folder. Returns the backup's full path (or $null if it failed).
+function Invoke-Backup([switch]$Manual) {
+    try {
+        Save-Data                                                      # back up exactly what's on screen
+        $dir = Get-BackupFolder
+        if (-not (Test-Path -LiteralPath $dir)) { [void](New-Item -ItemType Directory -Path $dir -Force) }
+        $stamp = if ($Manual) { (Get-Date).ToString('yyyy-MM-dd_HHmmss') } else { (Get-Date).ToString('yyyy-MM-dd') }
+        $dest = Join-Path $dir "TaskManager.backup-$stamp.json"
+        Copy-Item -LiteralPath $DataFile -Destination $dest -Force
+        # Keep the newest $BackupKeep backups
+        $old = @(Get-BackupFiles | Select-Object -Skip $BackupKeep)
+        foreach ($f in $old) { Remove-Item -LiteralPath $f.FullName -ErrorAction SilentlyContinue }
+        $script:Settings.LastBackup = (Get-Date).ToString('yyyy-MM-ddTHH:mm:ss')
+        Save-Data
+        Update-BackupInfo
+        return $dest
+    } catch {
+        if ($Manual) { [void][System.Windows.Forms.MessageBox]::Show("The backup couldn't be saved:`n`n$($_.Exception.Message)", 'Backup', 'OK', 'Warning') }
+        else { Show-Notice 'Backup' "Today's backup couldn't be saved. Check the backup folder in Settings." }
+        return $null
+    }
+}
+
+# Called every 30 seconds (and at start-up): one backup a day, at or after 6:00 AM
+function Test-DailyBackup {
+    $now = Get-Date
+    if ($now -lt $now.Date.AddHours(6)) { return }
+    $last = $null
+    if ($script:Settings.LastBackup) { try { $last = ([datetime]$script:Settings.LastBackup).Date } catch { } }
+    if ($last -eq $now.Date) { return }
+    [void](Invoke-Backup)
+}
+
+function Update-BackupInfo {
+    $bkFolder.Text = Get-BackupFolder
+    $files = @(Get-BackupFiles)
+    $last = if ($script:Settings.LastBackup) { try { ([datetime]$script:Settings.LastBackup).ToString('ddd M/d/yyyy h:mm tt') } catch { 'unknown' } } else { 'not yet' }
+    $where = if ($script:Settings.BackupFolder) { 'a folder you chose' } else { 'the same folder as your save file' }
+    $bkInfo.Text = "Last backup: $last.   Backups in the folder: $($files.Count) (the newest $BackupKeep are kept).`n" +
+                   "Backups go to $where. Your save file: $DataFile"
+}
+
+# Replaces the current data with a backup (after backing up the current data first)
+function Restore-FromBackup {
+    $dlg = New-Object System.Windows.Forms.OpenFileDialog
+    $dlg.Title = 'Restore from backup'
+    $dlg.Filter = 'Task Manager data (*.json)|*.json|All files (*.*)|*.*'
+    $dir = Get-BackupFolder
+    if (Test-Path -LiteralPath $dir) { $dlg.InitialDirectory = $dir }
+    if ($dlg.ShowDialog($form) -ne 'OK') { return }
+    $file = $dlg.FileName
+
+    # Check it really is Task Manager data before touching anything
+    try {
+        $raw = Get-Content -LiteralPath $file -Raw
+        $test = $raw | ConvertFrom-Json
+        $names = @($test.PSObject.Properties.Name)
+        if (-not ($test -is [array]) -and $names -notcontains 'Weeks' -and $names -notcontains 'Tasks') { throw 'not task data' }
+    } catch {
+        [void][System.Windows.Forms.MessageBox]::Show("That file doesn't look like Task Manager data, so nothing was changed.", 'Restore', 'OK', 'Warning')
+        return
+    }
+    $when = (Get-Item -LiteralPath $file).LastWriteTime.ToString('ddd M/d/yyyy h:mm tt')
+    $msg = "Replace your current data with this backup?`n`n$file`n(saved $when)`n`nYour current data is backed up first, so you can undo this by restoring that backup."
+    if ([System.Windows.Forms.MessageBox]::Show($msg, 'Restore from backup', 'YesNo', 'Question') -ne 'Yes') { return }
+
+    $safety = Invoke-Backup -Manual                                    # the current data, just in case
+    if (-not $safety) { return }
+    try {
+        Copy-Item -LiteralPath $file -Destination $DataFile -Force
+    } catch {
+        [void][System.Windows.Forms.MessageBox]::Show("The backup couldn't be restored:`n`n$($_.Exception.Message)", 'Restore', 'OK', 'Warning')
+        return
+    }
+    # Reload everything from the restored file, keeping this computer's backup settings
+    $keepFolder = $script:Settings.BackupFolder; $keepLast = $script:Settings.LastBackup
+    Show-Details $null
+    Load-Data
+    $script:Settings.BackupFolder = $keepFolder; $script:Settings.LastBackup = $keepLast
+    Use-Week (Get-ThisWeekKey)
+    Refresh-SectionCombo; Refresh-ProjectCombo; Load-SettingsUi; Update-WeekNav
+    Save-Data; Request-Refresh; Update-BackupInfo
+    [void][System.Windows.Forms.MessageBox]::Show("Restored. Your previous data was saved as:`n`n$safety", 'Restore from backup', 'OK', 'Information')
+}
+
+$bkChange.Add_Click({
+    $fb = New-Object System.Windows.Forms.FolderBrowserDialog
+    $fb.Description = 'Choose where daily backups are saved'
+    $fb.SelectedPath = Get-BackupFolder
+    if ($fb.ShowDialog($form) -eq 'OK' -and $fb.SelectedPath) {
+        $script:Settings.BackupFolder = $fb.SelectedPath
+        Save-Data; Update-BackupInfo
+    }
+})
+$bkDefault.Add_Click({ $script:Settings.BackupFolder = ''; Save-Data; Update-BackupInfo })
+$bkNow.Add_Click({
+    $f = Invoke-Backup -Manual
+    if ($f) { $statusLabel.Text = "Backed up to $f" }
+})
+$bkRestore.Add_Click({ Restore-FromBackup })
+$bkOpen.Add_Click({
+    $dir = Get-BackupFolder
+    if (-not (Test-Path -LiteralPath $dir)) { [void](New-Item -ItemType Directory -Path $dir -Force) }
+    Start-Process explorer.exe -ArgumentList "`"$dir`""
+})
+
 $snzTime.Add_ValueChanged({
     if ($script:LoadingSettings) { return }
     $script:Settings.SnoozeTime = $snzTime.Value.ToString('HH:mm')
@@ -4612,7 +4790,7 @@ Connect-WheelScroll $colHeader
 
 $wakeTimer = New-Object System.Windows.Forms.Timer
 $wakeTimer.Interval = 30000
-$wakeTimer.Add_Tick({ Test-WeekRollover; Test-RepeatRollover; Wake-Snoozed; Test-DailyBriefing })
+$wakeTimer.Add_Tick({ Test-WeekRollover; Test-RepeatRollover; Wake-Snoozed; Test-DailyBriefing; Test-DailyBackup })
 
 # Another copy was started: come to the front instead
 $showTimer = New-Object System.Windows.Forms.Timer
@@ -4647,6 +4825,8 @@ $form.Add_Shown({
     Refresh-All
     Test-NewWeek                                                       # new week? offer to bring last week's work over
     Update-RepeatingTasks                                              # missed repeats -> this period's instance
+    Test-DailyBackup                                                   # today's 6 AM backup, if it hasn't happened yet
+    Update-BackupInfo
     $titleBox.Focus()
     Wake-Snoozed
     $overdue = @(Get-CurrentWeekTasks | Where-Object { -not (Test-Snoozed $_) -and (Get-TaskStatus $_) -eq 'Overdue' }).Count

@@ -1,3 +1,4 @@
 TaskManager.json
 TaskManager.json.tmp
 *.before-weeks.json
+TaskManager.backup-*.json
