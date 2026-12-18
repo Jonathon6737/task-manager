@@ -1,5 +1,5 @@
 <#
-  TaskManager.ps1  (Task Manager v1.15)
+  TaskManager.ps1  (Task Manager v1.16)
   A task manager for Windows written in PowerShell. It needs no installs and no admin rights: it only uses
   the Windows Forms library built into Windows. Runs in Windows PowerShell 5.1 and PowerShell 7 on Windows.
 
@@ -27,7 +27,8 @@
               end of its period it becomes "Missed" and the current period's copy replaces it.
   Weeks     : each week (Sunday-Saturday) keeps its own sections, projects, tasks, questions and leave. A task
               shows in the weeks from when it was added to the week it was finished. When a new week starts
-              the app offers to carry unfinished work over (Yes is the default).
+              the app offers to carry unfinished work over (Yes is the default). "Not yet" keeps you in last
+              week; an amber "Start new week" button above Settings asks again when you're ready.
   Projects  : projects with a status, due date and notes; tasks link to them. Shows progress across weeks.
   Questions : questions with "who to ask"; the answer is typed in the pane on the right. Writing an answer
               marks the question answered.
@@ -145,7 +146,7 @@ if (-not $owned) {
 }
 
 $AppName          = 'Task Manager'
-$AppVersion       = '1.15'                                 # shown in the window title
+$AppVersion       = '1.16'                                 # shown in the window title
 $AppTitle         = "$AppName v$AppVersion"
 $OldDataFile      = Join-Path $HOME 'PSTasks.json'          # name used by earlier versions (only used with the default save file)
 $DefaultSections  = @('Focus', 'In progress', 'Waiting on others', 'Backlog')
@@ -582,6 +583,17 @@ function Set-FlatButton($b, [switch]$Primary) {
         $b.FlatAppearance.BorderColor = $btnBorder
         $b.FlatAppearance.MouseOverBackColor = $btnHover; $b.FlatAppearance.MouseDownBackColor = $secBack
     }
+}
+
+# Amber button style, used for "Not yet" and "Start new week"
+$amberBack  = [System.Drawing.Color]::FromArgb(217, 119, 6)
+$amberHover = [System.Drawing.Color]::FromArgb(180, 83, 9)
+function Set-AmberButton($b) {
+    $b.FlatStyle = 'Flat'; $b.UseVisualStyleBackColor = $false; $b.Height = 28
+    $b.Cursor = [System.Windows.Forms.Cursors]::Hand
+    $b.BackColor = $amberBack; $b.ForeColor = [System.Drawing.Color]::White
+    $b.FlatAppearance.BorderSize = 0
+    $b.FlatAppearance.MouseOverBackColor = $amberHover; $b.FlatAppearance.MouseDownBackColor = $amberHover
 }
 
 # A hairline along one edge of a toolbar
@@ -1265,6 +1277,8 @@ function Update-WeekNav {
         $form.Text = "$AppTitle - week of " + (Format-WeekRange $script:ViewWeek)
     }
     $weekTip.SetToolTip($weekLabel, 'Week of ' + (Format-WeekRange $script:ViewWeek) + '  (Sunday to Saturday)')
+    if ($script:WeekPromptLater -eq $thisKey) { $weekSub.Text = 'Start new week'; $weekSub.ForeColor = $amberBack; $weekSub.Cursor = [System.Windows.Forms.Cursors]::Hand }
+    Update-StartWeekButton
 }
 
 # Show a different week everywhere in the app
@@ -1280,11 +1294,24 @@ function Set-ViewWeek([string]$key) {
 
 $weekPrev.Add_Click({ Set-ViewWeek (([datetime]$script:ViewWeek).AddDays(-7).ToString('yyyy-MM-dd')) })
 $weekNext.Add_Click({ Set-ViewWeek (([datetime]$script:ViewWeek).AddDays(7).ToString('yyyy-MM-dd')) })
-$weekSub.Add_Click({ Set-ViewWeek (Get-ThisWeekKey) })
+$weekSub.Add_Click({ if ($script:WeekPromptLater -eq (Get-ThisWeekKey)) { Start-NewWeek } else { Set-ViewWeek (Get-ThisWeekKey) } })
 
 $navQuestions = New-NavButton 'Questions' $questionTab
 $navLeave     = New-NavButton 'On Leave' $leaveTab
-$sidebar.Controls.AddRange(@($navSettings, $navReports, $navSnoozed, $navLeave, $navQuestions, $navProjects, $navTasks, $weekPanel, $sideTitle))
+# "Start new week" (amber, just above Settings; hidden unless "Not yet" was chosen)
+$startWeekBtn = New-Object System.Windows.Forms.Button
+$startWeekBtn.Dock = 'Bottom'; $startWeekBtn.Height = 52; $startWeekBtn.Visible = $false
+$startWeekBtn.FlatStyle = 'Flat'; $startWeekBtn.FlatAppearance.BorderSize = 0; $startWeekBtn.UseVisualStyleBackColor = $false
+$startWeekBtn.BackColor = $amberBack; $startWeekBtn.ForeColor = [System.Drawing.Color]::White
+$startWeekBtn.FlatAppearance.MouseOverBackColor = $amberHover; $startWeekBtn.FlatAppearance.MouseDownBackColor = $amberHover
+$startWeekBtn.Font = New-Object System.Drawing.Font('Segoe UI', 9.5, [System.Drawing.FontStyle]::Bold)
+$startWeekBtn.TextAlign = 'MiddleLeft'; $startWeekBtn.Padding = '14,0,0,0'; $startWeekBtn.TabStop = $false
+$startWeekBtn.Cursor = [System.Windows.Forms.Cursors]::Hand
+$weekTip.SetToolTip($startWeekBtn, 'Start the new week and choose whether to bring last week''s unfinished work over')
+$startWeekBtn.Add_Click({ Start-NewWeek })
+$script:WeekPromptLater = $null                                        # this week's key after "Not yet" (asked again at next start)
+
+$sidebar.Controls.AddRange(@($startWeekBtn, $navSettings, $navReports, $navSnoozed, $navLeave, $navQuestions, $navProjects, $navTasks, $weekPanel, $sideTitle))
 $tabs.Add_SelectedIndexChanged({ Update-Nav; Update-BottomBar })
 
 # Bottom bar: only show the controls that do something on the current page
@@ -3864,6 +3891,7 @@ function Restore-FromBackup {
     Show-Details $null
     Load-Data
     $script:Settings.BackupFolder = $keepFolder; $script:Settings.LastBackup = $keepLast
+    $script:WeekPromptLater = $null
     Use-Week (Get-ThisWeekKey)
     Refresh-SectionCombo; Refresh-ProjectCombo; Load-SettingsUi; Update-WeekNav
     Save-Data; Request-Refresh; Update-BackupInfo
@@ -3953,7 +3981,7 @@ function Get-OpenProjects($w) {
     })
 }
 
-# The "It's a new week" window; returns $true to carry work over
+# The "It's a new week" window; returns 'Yes', 'No' or 'Later' (Not yet)
 function Show-NewWeekPrompt([string]$cur, [string]$prev, $tasks, $projects, $questions = @()) {
     $active  = @($tasks | Where-Object { -not (Test-Snoozed $_) -and -not $_.IsComment }).Count
     $notes   = @($tasks | Where-Object { $_.IsComment }).Count
@@ -3981,8 +4009,10 @@ function Show-NewWeekPrompt([string]$cur, [string]$prev, $tasks, $projects, $que
     if (@($questions).Count) { $lines += "    -  $(@($questions).Count) unanswered question(s)" }
     $lines += ''
     $lines += 'Your sections come along either way. Completed tasks stay with the week they were in, and you can still see that week with the arrows in the sidebar.'
+    $lines += ''
+    $lines += 'Not yet keeps you in last week until you click Start new week in the sidebar.'
     $body = New-Object System.Windows.Forms.Label
-    $body.Location = New-Object System.Drawing.Point(20, 54); $body.Size = New-Object System.Drawing.Size(420, 205)
+    $body.Location = New-Object System.Drawing.Point(20, 54); $body.Size = New-Object System.Drawing.Size(420, 210)
     $body.ForeColor = [System.Drawing.Color]::FromArgb(60, 70, 85)
     $body.Text = $lines -join "`n"
 
@@ -3990,43 +4020,67 @@ function Show-NewWeekPrompt([string]$cur, [string]$prev, $tasks, $projects, $que
     $yes.Text = 'Yes, bring them over'; $yes.Width = 170; $yes.DialogResult = 'Yes'
     $no = New-Object System.Windows.Forms.Button
     $no.Text = 'No, start fresh'; $no.Width = 130; $no.DialogResult = 'No'
-    Set-FlatButton $yes -Primary; Set-FlatButton $no
+    $later = New-Object System.Windows.Forms.Button
+    $later.Text = 'Not yet'; $later.Width = 100; $later.DialogResult = 'Ignore'
+    Set-FlatButton $yes -Primary; Set-FlatButton $no; Set-AmberButton $later
     $yes.Location = New-Object System.Drawing.Point(20, 270); $no.Location = New-Object System.Drawing.Point(198, 270)
-    $dlg.Controls.AddRange(@($head, $body, $yes, $no))
+    $later.Location = New-Object System.Drawing.Point(340, 270)
+    $tip = New-Object System.Windows.Forms.ToolTip
+    $tip.SetToolTip($later, 'Keep working in last week for now. Start the new week later with the button above Settings.')
+    $dlg.Controls.AddRange(@($head, $body, $yes, $no, $later))
     $dlg.AcceptButton = $yes                                           # Yes is the default (Enter)
     $dlg.Add_Shown({ $yes.Focus(); $dlg.Activate() })
 
-    $answer = $dlg.ShowDialog()
-    $dlg.Dispose()
-    [string]$answer -ne 'No'                                            # closing the window counts as yes
+    $answer = [string]$dlg.ShowDialog()
+    $tip.Dispose(); $dlg.Dispose()
+    switch ($answer) { 'No' { 'No' } 'Ignore' { 'Later' } default { 'Yes' } }   # closing the window counts as yes
 }
 
 # At the start of a new week, offers to bring unfinished work over from the most recent week
-function Test-NewWeek {
+# -Force: asked again from the "Start new week" button after choosing "Not yet"
+function Test-NewWeek([switch]$Force) {
     if ($script:InWeekPrompt) { return }
     $cur = Get-ThisWeekKey
-    if ([string]$script:Settings.LastWeekPrompt -eq $cur) { return }  # already asked this week
+    if ($script:WeekPromptLater -eq $cur -and -not $Force) { return }  # "Not yet": wait for the sidebar button
+    if ([string]$script:Settings.LastWeekPrompt -eq $cur) { $script:WeekPromptLater = $null; Update-StartWeekButton; return }  # already asked this week
     if ($script:Weeks.ContainsKey($cur) -and (Test-WeekHasData $script:Weeks[$cur])) {
-        $script:Settings.LastWeekPrompt = $cur; Save-Data; return
+        $script:Settings.LastWeekPrompt = $cur; $script:WeekPromptLater = $null; Update-StartWeekButton; Save-Data; return
     }
     $prev = Get-NearestWeekKey $cur -BeforeOnly
-    $w = Ensure-Week $cur                                              # gets the sections of the most recent week
-    $script:Settings.LastWeekPrompt = $cur
-    if (-not $prev) { Save-Data; return }
+    if (-not $prev) { [void](Ensure-Week $cur); $script:Settings.LastWeekPrompt = $cur; Save-Data; return }
 
     $pw = $script:Weeks[$prev]
     $tasks    = @($pw.Tasks | Where-Object { -not $_.Done -and -not $_.Missed })   # active + snoozed
     $projects = @(Get-OpenProjects $pw)
     $questions = @($pw.Questions | Where-Object { -not $_.Answered })
-    if (-not $tasks.Count -and -not $projects.Count -and -not $questions.Count) { Save-Data; return }
+    if (-not $tasks.Count -and -not $projects.Count -and -not $questions.Count) {
+        [void](Ensure-Week $cur); $script:Settings.LastWeekPrompt = $cur
+        $script:WeekPromptLater = $null; Update-StartWeekButton; Save-Data; return
+    }
 
     $script:InWeekPrompt = $true
     try {
         if ($form.WindowState -eq 'Minimized') { Show-Notice 'New week' 'Do you want to bring last week''s unfinished tasks over?' }
-        $yes = Show-NewWeekPrompt $cur $prev $tasks $projects $questions
+        $answer = Show-NewWeekPrompt $cur $prev $tasks $projects $questions
     } finally { $script:InWeekPrompt = $false }
 
-    if ($yes) {
+    if ($answer -eq 'Later') {
+        # Stay in last week. The empty new week is removed so nothing lands in it by accident.
+        $script:WeekPromptLater = $cur
+        if ($script:Weeks.ContainsKey($cur) -and -not (Test-WeekHasData $script:Weeks[$cur])) {
+            if ($script:ViewWeek -eq $cur) { Use-Week $prev; $script:ViewWeek = $null }
+            [void]$script:Weeks.Remove($cur)
+        }
+        if ($script:ViewWeek -ne $prev) { $script:ViewWeek = $null; Set-ViewWeek $prev }
+        Update-StartWeekButton; Update-WeekNav
+        Save-Data; Request-Refresh
+        return
+    }
+
+    $w = Ensure-Week $cur                                              # gets the sections of the most recent week
+    $script:Settings.LastWeekPrompt = $cur
+    $script:WeekPromptLater = $null
+    if ($answer -eq 'Yes') {
         foreach ($p in $projects) {
             if (-not @($w.Projects | Where-Object { $_.Id -eq $p.Id }).Count) { [void]$w.Projects.Add((Copy-Record $p)) }
         }
@@ -4040,17 +4094,43 @@ function Test-NewWeek {
             if (-not @($w.Questions | Where-Object { $_.Id -eq $q.Id }).Count) { [void]$w.Questions.Add((Copy-Record $q)) }
         }
     }
+    Update-StartWeekButton
     Save-Data
     Request-Refresh
 }
 
-# Called every 30 seconds: notices when Sunday arrives while the app is open
+# The amber "Start new week" button above Settings shows only after "Not yet"
+function Update-StartWeekButton {
+    $cur = Get-ThisWeekKey
+    $on = ($script:WeekPromptLater -eq $cur)
+    if ($on) {
+        $s = [datetime]$cur; $e = $s.AddDays(6)
+        $range = $s.ToString('MMM d') + ' - ' + $(if ($s.Month -eq $e.Month) { $e.ToString('%d') } else { $e.ToString('MMM d') })
+        $startWeekBtn.Text = ([string][char]0x25B6) + "  Start new week`n      " + $range
+    }
+    if ($startWeekBtn.Visible -ne $on) { $startWeekBtn.Visible = $on }
+}
+
+# Clicked "Start new week": ask again, then show the new week
+function Start-NewWeek {
+    $cur = Get-ThisWeekKey
+    Save-Notes
+    Test-NewWeek -Force
+    if ($script:WeekPromptLater -ne $cur) {                            # they chose Yes or No this time
+        if ($script:ViewWeek -eq $cur) {
+            Use-Week $cur; Refresh-SectionCombo; Refresh-ProjectCombo; Update-WeekNav; Request-Refresh
+        } else { Set-ViewWeek $cur }
+        Update-RepeatingTasks
+    }
+}
+
 function Test-WeekRollover {
     $cur = Get-ThisWeekKey
     if ($script:LastSeenWeek -eq $cur) { return }
     $wasViewingThisWeek = (-not $script:LastSeenWeek) -or ($script:ViewWeek -eq $script:LastSeenWeek)
     $script:LastSeenWeek = $cur
     Test-NewWeek
+    if ($script:WeekPromptLater -eq $cur) { return }                   # "Not yet": stay in last week
     if ($wasViewingThisWeek) {
         if ($script:ViewWeek -eq $cur) {                               # same week objects: just refresh what's shown
             Use-Week $cur; Refresh-SectionCombo; Refresh-ProjectCombo; Update-WeekNav; Request-Refresh
