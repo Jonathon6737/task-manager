@@ -1,5 +1,5 @@
 <#
-  TaskManager.ps1  (Task Manager v1.13)
+  TaskManager.ps1  (Task Manager v1.14)
   A task manager for Windows written in PowerShell. It needs no installs and no admin rights: it only uses
   the Windows Forms library built into Windows. Runs in Windows PowerShell 5.1 and PowerShell 7 on Windows.
 
@@ -39,6 +39,8 @@
   Settings  : briefing on/off and time, what double-click does, and the snooze "morning" time.
   Editing   : right-click any task, comment, question or project > "View / edit all details..." to change
               every field, including the dates it was added, completed, answered or snoozed until.
+  Transfer  : right-click a task > Transfer... to hand it to someone (name optional). It's marked completed
+              and "Transferred"; a transferred repeating task stops repeating. Un-ticking it reopens it.
   Shortcuts : Enter = add, Space = done/undo, S = snooze menu, F2 = rename, Delete = delete,
               Ctrl+Up / Ctrl+Down = move to previous/next section. Right-click for everything else.
 
@@ -114,7 +116,7 @@ if (-not $owned) {
 }
 
 $AppName          = 'Task Manager'
-$AppVersion       = '1.13'                                 # shown in the window title
+$AppVersion       = '1.14'                                 # shown in the window title
 $AppTitle         = "$AppName v$AppVersion"
 $DataFile         = Join-Path $HOME 'TaskManager.json'
 $OldDataFile      = Join-Path $HOME 'PSTasks.json'          # name used by earlier versions
@@ -156,7 +158,7 @@ function Set-Field($obj, [string]$name, $value) {
 
 # Fills in any missing fields on a task loaded from the file (older versions had fewer) and tidies their values
 function Repair-Task($t) {
-    foreach ($p in 'Id', 'Section', 'Priority', 'Due', 'Done', 'DoneDate', 'SnoozeUntil', 'Created', 'Notes', 'ProjectId', 'Repeat', 'NextId', 'AutoSnooze', 'IsComment', 'Missed', 'MissedDate') {
+    foreach ($p in 'Id', 'Section', 'Priority', 'Due', 'Done', 'DoneDate', 'SnoozeUntil', 'Created', 'Notes', 'ProjectId', 'Repeat', 'NextId', 'AutoSnooze', 'IsComment', 'Missed', 'MissedDate', 'Transferred', 'TransferredTo') {
         if ($t.PSObject.Properties.Name -notcontains $p) { $t | Add-Member -NotePropertyName $p -NotePropertyValue $null }
     }
     if (-not $t.Id)       { $t.Id = [guid]::NewGuid().ToString() }
@@ -166,6 +168,7 @@ function Repair-Task($t) {
     $t.Done        = [bool]$t.Done
     $t.IsComment   = [bool]$t.IsComment
     $t.Missed      = [bool]$t.Missed
+    $t.Transferred = [bool]$t.Transferred
     $t.Due         = ConvertTo-DateText $t.Due
     $t.SnoozeUntil = ConvertTo-DateText $t.SnoozeUntil -WithTime
     $t.DoneDate    = ConvertTo-DateText $t.DoneDate
@@ -1293,8 +1296,8 @@ function New-TaskRow($t, [string]$mode) {
             $cells = @($t.Section, $until, $dueText)
         }
         'Due date' { $cells = @($t.Section, $t.Priority, $dueText) }
-        'Project'  { $cells = @($t.Section, $t.Priority, $dueText, $(if (Test-Snoozed $t) { if ($t.AutoSnooze) { 'Upcoming' } else { 'Snoozed' } } else { $status })) }
-        default    { $cells = @($t.Priority, $dueText, $(if (Test-Snoozed $t) { if ($t.AutoSnooze) { 'Upcoming' } else { 'Snoozed' } } else { $status })) }
+        'Project'  { $cells = @($t.Section, $t.Priority, $dueText, $(if (Test-Snoozed $t) { if ($t.AutoSnooze) { 'Upcoming' } else { 'Snoozed' } } elseif ($t.Transferred) { 'Transferred' } else { $status })) }
+        default    { $cells = @($t.Priority, $dueText, $(if (Test-Snoozed $t) { if ($t.AutoSnooze) { 'Upcoming' } else { 'Snoozed' } } elseif ($t.Transferred) { 'Transferred' } else { $status })) }
     }
     $hasMove = $mode -ne 'Snoozed' -and $mode -ne 'Project'
     if ($hasMove) { $cells += $MoveGlyphs }
@@ -1632,7 +1635,7 @@ function Repair-RepeatSeries {
     foreach ($t in $pool) { $byId[[string]$t.Id] = $t }
     $changed = $false
     foreach ($t in $pool) {
-        if (-not $t.Repeat -or $t.IsComment) { continue }
+        if (-not $t.Repeat -or $t.IsComment -or $t.Transferred) { continue }   # transferred: the series is someone else's now
         if ($t.NextId -and ($byId.ContainsKey([string]$t.NextId) -or $script:Deleted.ContainsKey([string]$t.NextId))) { continue }   # not the end of its series
         $here = @($curList | Where-Object { $_.Id -eq $t.Id })[0]
         if (-not $t.Done -and -not $t.Missed) {
@@ -1680,6 +1683,7 @@ function Toggle-Done {
     foreach ($t in $sel) {
         $t.Done = -not [bool]$t.Done
         $t.DoneDate = if ($t.Done) { (Get-Date).ToString('yyyy-MM-dd') } else { $null }
+        Set-Field $t 'Transferred' $false; Set-Field $t 'TransferredTo' $null     # done/undo is never a transfer
         if ($t.Done) {
             $t.SnoozeUntil = $null
             if ($t.Repeat -and -not $t.NextId) { $n = New-NextOccurrence $t; if ($n) { $made += $n } }
@@ -1693,7 +1697,7 @@ function Toggle-Done {
             }
             $t.NextId = $null
         }
-        Sync-LaterCopies $t 'Tasks' @('Done', 'DoneDate', 'SnoozeUntil', 'NextId')
+        Sync-LaterCopies $t 'Tasks' @('Done', 'DoneDate', 'SnoozeUntil', 'NextId', 'Transferred', 'TransferredTo')
     }
     Save-Data; Request-Refresh
     if ($made.Count -eq 1) {
@@ -1704,6 +1708,51 @@ function Toggle-Done {
 }
 
 # Sets how the selected tasks repeat
+# Transfer: hand a task to someone else. It's marked completed and "Transferred" (with who to, if given).
+# A transferred repeating task doesn't make a next copy: the series is now someone else's.
+function Transfer-Selected {
+    $sel = Get-SelectionOrHint; if (-not $sel.Count) { return }
+    $sel = @($sel | Where-Object { -not $_.IsComment -and -not $_.Missed })
+    if (-not $sel.Count) { $statusLabel.Text = 'Comments and missed repeats can''t be transferred.'; return }
+
+    $dlg = New-Object System.Windows.Forms.Form
+    $dlg.Text = 'Transfer'; $dlg.FormBorderStyle = 'FixedDialog'; $dlg.StartPosition = 'CenterParent'
+    $dlg.MinimizeBox = $false; $dlg.MaximizeBox = $false; $dlg.ShowInTaskbar = $false
+    $dlg.Font = $form.Font; $dlg.BackColor = [System.Drawing.Color]::White; $dlg.ClientSize = New-Object System.Drawing.Size(380, 140)
+    $lbl = New-Object System.Windows.Forms.Label
+    $lbl.Location = New-Object System.Drawing.Point(16, 14); $lbl.Size = New-Object System.Drawing.Size(350, 40)
+    $lbl.Text = $(if ($sel.Count -eq 1) { "Transfer `"$($sel[0].Title)`" to:" } else { "Transfer $($sel.Count) tasks to:" }) + "`n(optional - leave empty if no one in particular)"
+    $who = New-Object System.Windows.Forms.TextBox
+    $who.Location = New-Object System.Drawing.Point(16, 60); $who.Width = 348
+    $ok = New-Object System.Windows.Forms.Button
+    $ok.Text = 'Transfer'; $ok.Width = 90; $ok.DialogResult = 'OK'; $ok.Location = New-Object System.Drawing.Point(178, 100)
+    $cancel = New-Object System.Windows.Forms.Button
+    $cancel.Text = 'Cancel'; $cancel.Width = 90; $cancel.DialogResult = 'Cancel'; $cancel.Location = New-Object System.Drawing.Point(274, 100)
+    Set-FlatButton $ok -Primary; Set-FlatButton $cancel
+    $dlg.Controls.AddRange(@($lbl, $who, $ok, $cancel)); $dlg.AcceptButton = $ok; $dlg.CancelButton = $cancel
+    $answer = $dlg.ShowDialog($form); $name = $who.Text.Trim(); $dlg.Dispose()
+    if ($answer -ne 'OK') { return }
+
+    foreach ($t in $sel) {
+        $t.Done = $true
+        $t.DoneDate = (Get-Date).ToString('yyyy-MM-dd')
+        $t.SnoozeUntil = $null
+        Set-Field $t 'AutoSnooze' $false
+        Set-Field $t 'Transferred' $true
+        Set-Field $t 'TransferredTo' $(if ($name) { $name } else { $null })
+        Sync-LaterCopies $t 'Tasks' @('Done', 'DoneDate', 'SnoozeUntil', 'NextId', 'Transferred', 'TransferredTo')
+    }
+    Save-Data; Request-Refresh
+    $statusLabel.Text = "Transferred $($sel.Count) task(s)" + $(if ($name) { " to $name." } else { '.' })
+}
+
+# Short text for a transferred task, e.g. "Transferred to Sam"
+function Get-TransferText($t, [switch]$WithDate) {
+    $txt = 'Transferred' + $(if ($t.TransferredTo) { " to $($t.TransferredTo)" } else { '' })
+    if ($WithDate -and $t.DoneDate) { $txt += ' ' + ([datetime]$t.DoneDate).ToString('ddd M/d') }
+    $txt
+}
+
 function Set-SelectedRepeat([string]$choice) {
     $sel = Get-SelectionOrHint; if (-not $sel.Count) { return }
     $value = if (-not $choice -or $choice -eq 'Does not repeat') { $null } else { $choice }
@@ -2209,6 +2258,7 @@ Add-SnoozeItems $snoozeMenu.Items
 # Right-click menu for tasks
 $rowMenu      = New-Object System.Windows.Forms.ContextMenuStrip
 $miDone       = New-MenuItem 'Done / Undo' { Toggle-Done }
+$miTransfer   = New-MenuItem 'Transfer...' { Transfer-Selected }
 $miSnooze     = New-MenuItem 'Snooze' $null
 Add-SnoozeItems $miSnooze.DropDownItems
 # Rebuilds the snooze menus (after the snooze time setting changes)
@@ -2231,7 +2281,7 @@ $miDetails    = New-MenuItem 'Edit details' {
 $miDelete     = New-MenuItem 'Delete' { Remove-Selected }
 $miView       = New-MenuItem 'View / edit all details...' { $o = Get-MenuItemTag $rowMenu; if ($o -and $o.Kind -ne 'Leave') { Show-ItemEditor $o } }
 $miViewSep    = New-Object System.Windows.Forms.ToolStripSeparator
-$rowMenu.Items.AddRange(@($miView, $miViewSep, $miDone, $miSnooze, $miUnsnooze, (New-Object System.Windows.Forms.ToolStripSeparator),
+$rowMenu.Items.AddRange(@($miView, $miViewSep, $miDone, $miTransfer, $miSnooze, $miUnsnooze, (New-Object System.Windows.Forms.ToolStripSeparator),
                           $miMove, $miProject, $miPriority, $miDue, $miRepeat, $miEdit, $miDetails, (New-Object System.Windows.Forms.ToolStripSeparator), $miDelete))
 # Right-clicking an up/down arrow: list every section in that direction to jump straight to
 $arrowMenu = New-Object System.Windows.Forms.ContextMenuStrip
@@ -2296,7 +2346,7 @@ $rowMenu.Add_Opening({
     $miUnsnooze.Visible = [bool](@($sel | Where-Object { $_.SnoozeUntil }).Count)
     # Comments only get the options that make sense for a note
     $allNotes = -not @($sel | Where-Object { -not $_.IsComment }).Count
-    foreach ($mi in @($miDone, $miSnooze, $miProject, $miPriority, $miDue, $miRepeat)) { $mi.Visible = -not $allNotes }
+    foreach ($mi in @($miDone, $miTransfer, $miSnooze, $miProject, $miPriority, $miDue, $miRepeat)) { $mi.Visible = -not $allNotes }
     if ($allNotes) { $miUnsnooze.Visible = $false }
     $miMove.DropDownItems.Clear()
     foreach ($s in $script:Sections) { [void]$miMove.DropDownItems.Add((New-MenuItem $s { Set-SelectedProperty 'Section' $this.Tag } $s)) }
@@ -3016,6 +3066,7 @@ function Get-QuestionCountText($rep) {
 # Status text for a task in reports (completed date, snoozed until, upcoming, overdue...)
 function Get-ReportStatus($t) {
     if ($t.IsComment) { return 'Comment' }
+    if ($t.Transferred) { return Get-TransferText $t -WithDate }
     if ($t.Done) { return 'Completed ' + $(if ($t.DoneDate) { ([datetime]$t.DoneDate).ToString('ddd M/d') } else { '' }) }
     if ((Test-Snoozed $t) -and $t.AutoSnooze) { return 'Upcoming: ' + ([datetime]$t.SnoozeUntil).ToString('ddd M/d') }
     if (Test-Snoozed $t) {                                             # e.g. "Snoozed until Mon 12/14 6 AM"
@@ -3232,7 +3283,7 @@ function Get-ReportItemInfo($t) {
         return @{ Mark = [string][char]0x2022; Title = $row.Task; Tag = ''; Status = ''; StatusKind = 'comment'
                   Extra = ''; Details = $row.Details; Priority = ''; IsComment = $true }
     }
-    $kindOf = if ($t.Done) { 'done' } elseif ($row.Status -eq 'Overdue') { 'overdue' } elseif ($row.Status -eq 'Due today') { 'today' }
+    $kindOf = if ($t.Transferred) { 'transferred' } elseif ($t.Done) { 'done' } elseif ($row.Status -eq 'Overdue') { 'overdue' } elseif ($row.Status -eq 'Due today') { 'today' }
               elseif ($row.Status -like 'Snoozed*' -or $row.Status -like 'Upcoming*') { 'snoozed' } else { 'open' }
     $status = if ($t.Done) { $row.Status }
               elseif ($kindOf -in 'overdue', 'today') { "Due $($row.Due) - $($row.Status)" }
@@ -3357,7 +3408,7 @@ function ConvertTo-HtmlText([string]$s) {
 function Format-ReportHtml($rep, $blocks) {
     $H = { param($s) ConvertTo-HtmlText ([string]$s) }
     $font = "font-family:'Segoe UI',Arial,sans-serif;"
-    $statusColors = @{ done = '#15803d'; overdue = '#b91c1c'; today = '#c2410c'; snoozed = '#64748b'; open = '#334155'; comment = '#5c508c' }
+    $statusColors = @{ transferred = '#6d28d9'; done = '#15803d'; overdue = '#b91c1c'; today = '#c2410c'; snoozed = '#64748b'; open = '#334155'; comment = '#5c508c' }
     $sb = New-Object System.Text.StringBuilder
     [void]$sb.Append("<div style=`"$font font-size:10.5pt;color:#1e293b`">")
     [void]$sb.Append("<div style=`"font-size:16pt;font-weight:bold;color:#1e2a3d`">Task report &ndash; $(& $H $rep.Range.Name)</div>")
@@ -3382,7 +3433,7 @@ function Format-ReportHtml($rep, $blocks) {
         } else {
             foreach ($t in $b.Items) {
                 $i = Get-ReportItemInfo $t
-                $titleStyle = if ($i.IsComment) { 'font-style:italic;color:#5c508c;' } elseif ($i.StatusKind -eq 'done') { 'color:#475569;' } else { '' }
+                $titleStyle = if ($i.IsComment) { 'font-style:italic;color:#5c508c;' } elseif ($i.StatusKind -in 'done', 'transferred') { 'color:#475569;' } else { '' }
                 $pill = switch ($i.Priority) {
                     'Critical' { ' <span style="background:#fde4e4;color:#991b1b;font-size:8.5pt;padding:0 5px">Critical</span>' }
                     'High'     { ' <span style="background:#fff2d4;color:#854d0e;font-size:8.5pt;padding:0 5px">High</span>' }
@@ -4129,6 +4180,8 @@ function Get-EditorFields([string]$kind) {
         @{ Prop = 'Repeat'; Label = 'Repeats'; Type = 'combo'; Items = $RepeatChoices }
         @{ Prop = 'Done'; Label = 'Completed'; Type = 'bool' }
         @{ Prop = 'DoneDate'; Label = 'Completed on'; Type = 'date'; Optional = $true }
+        @{ Prop = 'Transferred'; Label = 'Transferred'; Type = 'bool' }
+        @{ Prop = 'TransferredTo'; Label = 'Transferred to'; Type = 'text' }
         @{ Prop = 'SnoozeUntil'; Label = 'Snoozed until'; Type = 'datetime'; Optional = $true }
         @{ Prop = 'Created'; Label = 'Added on'; Type = 'date' }
         @{ Prop = 'Notes'; Label = 'Details'; Type = 'multiline' }
@@ -4241,6 +4294,8 @@ function Show-ItemEditor($obj) {
     switch ($kind) {
         'Task' {
             if ($obj.DoneDate -and -not $obj.Done) { $obj.Done = $true }   # a "Completed on" date means it's completed
+            if ($obj.Transferred -or $obj.TransferredTo) { $obj.Transferred = $true; $obj.Done = $true }   # a transfer is completed
+            if (-not $obj.Done) { $obj.Transferred = $false; $obj.TransferredTo = $null }
             if ($obj.Done) {
                 if (-not $obj.DoneDate) { $obj.DoneDate = (Get-Date).ToString('yyyy-MM-dd') }
                 $obj.SnoozeUntil = $null
@@ -4248,9 +4303,9 @@ function Show-ItemEditor($obj) {
             } else { $obj.DoneDate = $null }
             if ($obj.SnoozeUntil -ne $oldSnooze) { $obj | Add-Member -NotePropertyName AutoSnooze -NotePropertyValue $false -Force }
             if ($obj.Repeat -and -not $obj.Due) { $obj.Due = (Get-Date).ToString('yyyy-MM-dd') }
-            if ($obj.Done -and -not $wasDone -and $obj.Repeat -and -not $obj.NextId) { [void](New-NextOccurrence $obj) }
+            if ($obj.Done -and -not $wasDone -and -not $obj.Transferred -and $obj.Repeat -and -not $obj.NextId) { [void](New-NextOccurrence $obj) }
             if ($obj.Section -and $script:Sections -notcontains $obj.Section) { [void]$script:Sections.Add([string]$obj.Section) }
-            Sync-LaterCopies $obj 'Tasks' @('Done', 'DoneDate', 'SnoozeUntil', 'NextId')
+            Sync-LaterCopies $obj 'Tasks' @('Done', 'DoneDate', 'SnoozeUntil', 'NextId', 'Transferred', 'TransferredTo')
         }
         'Comment' { }
         'Question' {
@@ -4310,7 +4365,8 @@ function Set-DetailLabels($t) {
     if ($t.Due)         { $bits += 'Due: ' + ([datetime]$t.Due).ToString('ddd M/d/yyyy') }
     if ($repeatText)    { $bits += $repeatText }
     if ($t.SnoozeUntil) { $bits += 'Snoozed until: ' + ([datetime]$t.SnoozeUntil).ToString('ddd M/d  h:mm tt') }
-    if ($t.Done)        { $bits += 'Completed' + $(if ($t.DoneDate) { ': ' + ([datetime]$t.DoneDate).ToString('M/d/yyyy') } else { '' }) }
+    if ($t.Transferred) { $bits += (Get-TransferText $t) + $(if ($t.DoneDate) { ': ' + ([datetime]$t.DoneDate).ToString('M/d/yyyy') } else { '' }) }
+    elseif ($t.Done)    { $bits += 'Completed' + $(if ($t.DoneDate) { ': ' + ([datetime]$t.DoneDate).ToString('M/d/yyyy') } else { '' }) }
     if ($t.Created)     { $bits += 'Added: ' + ([datetime]$t.Created).ToString('M/d/yyyy') }
     $detInfo.Text = $bits -join "`n"
     Layout-Details
