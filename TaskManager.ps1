@@ -1,5 +1,5 @@
 <#
-  TaskManager.ps1  (Task Manager v1.16)
+  TaskManager.ps1  (Task Manager v1.17)
   A task manager for Windows written in PowerShell. It needs no installs and no admin rights: it only uses
   the Windows Forms library built into Windows. Runs in Windows PowerShell 5.1 and PowerShell 7 on Windows.
 
@@ -146,7 +146,7 @@ if (-not $owned) {
 }
 
 $AppName          = 'Task Manager'
-$AppVersion       = '1.16'                                 # shown in the window title
+$AppVersion       = '1.17'                                 # shown in the window title
 $AppTitle         = "$AppName v$AppVersion"
 $OldDataFile      = Join-Path $HOME 'PSTasks.json'          # name used by earlier versions (only used with the default save file)
 $DefaultSections  = @('Focus', 'In progress', 'Waiting on others', 'Backlog')
@@ -1665,8 +1665,10 @@ function New-NextOccurrence($t, [switch]$CurrentPeriod, $IntoList = $null) {
     else {
         # Normally the current week, so it's seen and wakes up; otherwise the newest week that has this task
         $thisKey = Get-ThisWeekKey
-        $list = if ($script:Weeks.ContainsKey($thisKey)) { $script:Weeks[$thisKey].Tasks } else { Get-TaskWeekList $t }
+        # (Assigned in each branch: "$list = if ..." would turn the list into a fixed-size array)
+        if ($script:Weeks.ContainsKey($thisKey)) { $list = $script:Weeks[$thisKey].Tasks } else { $list = Get-TaskWeekList $t }
     }
+    if ($list -isnot [System.Collections.IList] -or $list.IsFixedSize) { $list = $script:Tasks }   # safety net
     [void]$list.Add($copy)
     $t.NextId = $copy.Id
     $copy
